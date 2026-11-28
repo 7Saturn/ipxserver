@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using IpxServer.Federation;
 
 namespace IpxServer;
 
@@ -25,7 +26,7 @@ namespace IpxServer;
 /// Those only set a flag, which the main loop picks up at its next round, so
 /// no locking is needed anywhere.
 /// </summary>
-internal sealed class Server : IDisposable
+internal sealed partial class Server : IDisposable
 {
     /// <summary>
     /// How long a host stays in the penalty box, in seconds (10 minutes).
@@ -75,6 +76,26 @@ internal sealed class Server : IDisposable
     private readonly Dictionary<string, Client> _clients = new();
 
     /// <summary>
+    /// Index of the registered clients by node address: node -> host
+    /// identifier. Kept in step with <see cref="_clients"/> by
+    /// <see cref="Register"/>, <see cref="RemoveClient"/> and
+    /// <see cref="RemoveAllClients"/>.
+    /// </summary>
+    private readonly Dictionary<string, string> _nodeIndex = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The first 4 bytes of every node address this server assigns, see
+    /// <see cref="NodePrefix"/>.
+    /// </summary>
+    private readonly byte[] _nodePrefix;
+
+    /// <summary><see cref="_nodePrefix"/> as 8 hex digits.</summary>
+    private readonly string _nodePrefixHex;
+
+    /// <summary>The last 2 bytes of the next node address to try.</summary>
+    private int _nextNodeCounter = 1;
+
+    /// <summary>
     /// The bad guys (%ignore).
     /// Keys are IPs. Yes, we block entire IPs, not considering ports. A port
     /// switch is easily done and filtering for it, too, would just keep actual
@@ -121,7 +142,12 @@ internal sealed class Server : IDisposable
 
         int nodePort = opts.Ipv6Only ? opts.Port6 : opts.Port;
         IpxSrvNode = MakeNode(IPAddress.Any.GetAddressBytes(), nodePort);
+        _nodePrefix = NodePrefix.Effective(opts);
+        _nodePrefixHex = Convert.ToHexStringLower(_nodePrefix);
     }
+
+    /// <summary>The node prefix of this server as 8 hex digits (for the log and tests).</summary>
+    public string NodePrefixHex => _nodePrefixHex;
 
     /// <summary>
     /// Supplies the current time as epoch time stamp in seconds. Tests replace
@@ -225,11 +251,17 @@ internal sealed class Server : IDisposable
     /// </summary>
     public void Run()
     {
-        var sockets = new List<Socket>(2);
+        var sockets = new List<Socket>(3);
         if (_sock4 != null) sockets.Add(_sock4);
         if (_sock6 != null) sockets.Add(_sock6);
         if (sockets.Count == 0) {
             throw new InvalidOperationException("OpenSockets() must be called before Run().");
+        }
+        // The federation's partner threads wake the loop up through this
+        // socket when they have news (see FederationHub).
+        Socket? wakeSocket = _federation?.WakeSocket;
+        if (wakeSocket != null) {
+            sockets.Add(wakeSocket);
         }
 
         while (_running)
@@ -265,11 +297,18 @@ internal sealed class Server : IDisposable
             // traffic at all.
             DoCleanup(ts);
 
+            // News from the partner threads, probes which are due.
+            ProcessFederation();
+
             // Without a packet (timeout) this loop is simply skipped. If both
             // sockets have data, each one gets its turn. If there are more
             // packets waiting, Select() returns immediately in the next round.
             foreach (Socket sock in _readable)
             {
+                if (sock == wakeSocket) {
+                    _federation!.DrainWakeSocket();
+                    continue;
+                }
                 ReceiveAndHandle(sock, ts);
             }
         }
@@ -316,6 +355,20 @@ internal sealed class Server : IDisposable
     {
         string srcaddr = src.Address.ToString();
 
+        // Federation: probes and fragments of partners (network "IPXR"), and
+        // relay packets from a partner's learned end point, never take the
+        // way of client packets.
+        if (_links.Count > 0) {
+            if (LinkPackets.IsLinkPacket(packet)) {
+                HandleLinkPacket(src, packet);
+                return;
+            }
+            if (_linkByEndPoint.TryGetValue(src, out LinkState? link)) {
+                HandleRelayPacket(link, src, packet, src.AddressFamily == AddressFamily.InterNetworkV6);
+                return;
+            }
+        }
+
         bool viaIpv6 = src.AddressFamily == AddressFamily.InterNetworkV6;
         IpxDatagram? dgrm = IpxDecode(srcaddr, packet, viaIpv6);
         if (dgrm == null) {
@@ -331,7 +384,9 @@ internal sealed class Server : IDisposable
             if (IsReRegistration(srcIdentifier)) {
                 return;
             }
-            Register(ts, src);
+            if (!Register(ts, src)) {
+                return;
+            }
             // After registration we have to respond, too.
             needToRespond = true;
         }
@@ -349,7 +404,7 @@ internal sealed class Server : IDisposable
             client.Sent += packet.Length;
 
             _log.Syslog(LogLevel.Debug,
-                        $"[{srcIdentifier}] pkt {dgrm.Src.Node} > {dgrm.Dst.Node}");
+                        $"[{srcIdentifier}] pkt {FormatNode(dgrm.Src.Node)} > {FormatNode(dgrm.Dst.Node)}");
 
             // This is actual payload communication, not just managing things.
             // We are acting as a switch, sending directed messages only to the
@@ -358,6 +413,8 @@ internal sealed class Server : IDisposable
             {
                 SockSend(packet, destIdentifier);
             }
+            // Federation: broadcasts and packets for clients of a partner.
+            ForwardToPartners(dgrm, packet);
         }
 
         if (needToRespond) {
@@ -394,7 +451,7 @@ internal sealed class Server : IDisposable
             string dataRate = GetDataRates(clientIdentifier);
             _log.Both(LogLevel.Notice,
                       $"[{clientIdentifier}] idle timeout reached, removing it ({dataRate}).");
-            _clients.Remove(clientIdentifier);
+            RemoveClient(clientIdentifier);
             removedClients++;
         }
 
@@ -543,17 +600,14 @@ internal sealed class Server : IDisposable
     /// Equivalent of register() of the Perl version: adds a new client to the
     /// list and assigns its IPX node address.
     /// </summary>
-    private void Register(long ts, IPEndPoint src)
+    /// <returns>False if no node address is left (65536 clients registered).</returns>
+    private bool Register(long ts, IPEndPoint src)
     {
-        // TODO connected bad guys can deduce the UDP src port and addr
-        //	of other clients and spoof packets from them if there
-        //	is no egress rpf at the end (or same subnet).  A fix
-        //	for this would be to make the node addres a folded HMAC
-        //	(however, although trivial, it might not be worth doing).
-        //	If we end up doing this, it probably is safe to pay
-        //	attention to those 'ICMP unreachable' messages that come
-        //	back when we have a disconnected client
-        string node = AssignNode(src);
+        string? node = AssignNode();
+        if (node == null) {
+            _log.Both(LogLevel.Err, $"[{src}] registration refused: all {0x10000} node addresses are in use");
+            return false;
+        }
         string srcIdentifier = GetHostIdentifier(src);
         _clients[srcIdentifier] = new Client
         {
@@ -564,62 +618,83 @@ internal sealed class Server : IDisposable
             TsF = ts,
             TsC = ts,
         };
-        _log.Both(LogLevel.Notice, $"[{src.Address}] registered client {node}");
+        _nodeIndex[node] = srcIdentifier;
+        _log.Both(LogLevel.Notice, $"[{src.Address}] registered client {FormatNode(node)}");
+        AnnounceRegistered(node);
+        return true;
+    }
+
+    /// <summary>Removes one client and tells the partners (UNREG).</summary>
+    private void RemoveClient(string identifier)
+    {
+        if (_clients.Remove(identifier, out Client? client)) {
+            _nodeIndex.Remove(client.Node);
+            AnnounceRemoved(client.Node);
+        }
+    }
+
+    /// <summary>Removes all clients (SIGHUP) and tells the partners (empty FULL_SYNC).</summary>
+    private void RemoveAllClients()
+    {
+        _clients.Clear();
+        _nodeIndex.Clear();
+        AnnounceAllRemoved();
     }
 
     /// <summary>
-    /// Determines the IPX node address (6 bytes) for a new client.
+    /// Determines the IPX node address (6 bytes) for a new client: the node
+    /// prefix of this server (4 bytes, see <see cref="NodePrefix"/>) followed
+    /// by a counter (2 bytes), e.g. 4a02c3f1 0007.
     ///
-    /// IPv4, exactly as in the Perl version: the 4 bytes of the IP address
-    /// followed by the 2 bytes of the UDP port, e.g. 192.168.0.2:58619 becomes
-    /// c0a80002e4fb. (rfc1234 does not seem to be completely NAT safe so we
-    /// include the src port too, also makes 'ipxnet ping' pretty.)
+    /// For the clients this is transparent: DOSBox and IPXWrapper take
+    /// whatever node the registration answer contains, send everything to
+    /// the server, and never use the node as an address. (Only DOSBox's
+    /// "IPXNET PING" prints nodes as if they were IP address and port.)
     ///
-    /// IPv6: The 16 bytes of an IPv6 address do not fit into an IPX node
-    /// address. So the node is derived from a hash of address and port
-    /// instead: the byte 0xfd followed by 5 bytes (40 bits) of the hash.
-    /// The leading 0xfd guarantees that such a node can never be the same as
-    /// the one of an IPv4 client, as IPv4 addresses starting with 253 are
-    /// reserved and never appear as a sender. It also cannot be the broadcast,
-    /// the registration or the server node. Should two IPv6 clients happen to
-    /// get the same hash (1 : 2^40 per pair), the next free value is searched.
-    /// The same client (address and port) gets the same node again when it
-    /// re-connects later, just as IPv4 clients do.
+    /// Why not IP address and port as in the Perl version? Every client could
+    /// read the public address of all others from their nodes, and use it to
+    /// send packets in their name (see the old TODO about spoofing). And in a
+    /// federation, the prefix tells which server a client belongs to, and
+    /// nodes of different servers can never collide.
+    ///
+    /// The counter is not random but counts up, skipping nodes in use: a
+    /// node which just became free is only handed out again after 65536
+    /// further registrations, so packets still meant for a client which left
+    /// do not reach a new one right away.
     /// </summary>
-    private string AssignNode(IPEndPoint src)
+    /// <returns>The node, or null if all 65536 are in use.</returns>
+    private string? AssignNode()
     {
-        byte[] address = src.Address.GetAddressBytes();
-        if (src.AddressFamily == AddressFamily.InterNetwork) {
-            return MakeNode(address, src.Port);
-        }
-
-        // Input of the hash: address, scope (distinguishes equal link-local
-        // addresses on different network interfaces), port and an attempt
-        // counter for the collision handling.
-        byte[] input = new byte[address.Length + sizeof(long) + sizeof(ushort) + 1];
-        address.CopyTo(input, 0);
-        BinaryPrimitives.WriteInt64BigEndian(input.AsSpan(address.Length), src.Address.ScopeId);
-        BinaryPrimitives.WriteUInt16BigEndian(input.AsSpan(address.Length + sizeof(long)),
-                                              (ushort)src.Port);
-        Span<byte> hashBytes = stackalloc byte[sizeof(ulong)];
-        for (int attempt = 0; ; attempt++)
+        for (int attempt = 0; attempt < 0x10000; attempt++)
         {
-            input[^1] = (byte)attempt;
-            BinaryPrimitives.WriteUInt64BigEndian(hashBytes, Fnv1a64(input));
-            string node = "fd" + Convert.ToHexStringLower(hashBytes[..5]);
-            if (!_clients.Values.Any(client => client.Node == node)) {
+            int counter = _nextNodeCounter;
+            _nextNodeCounter = (_nextNodeCounter + 1) & 0xffff;
+            string node = _nodePrefixHex + counter.ToString("x4", CultureInfo.InvariantCulture);
+            if (!_nodeIndex.ContainsKey(node)) {
                 return node;
             }
         }
+        return null;
     }
 
     /// <summary>
+    /// Formats a node address for the log: prefix and counter separated by a
+    /// colon, e.g. 4a02c3f1:0007. Nodes of the server itself and broadcasts
+    /// are printed as they are.
+    /// </summary>
+    internal static string FormatNode(string node) =>
+        node.Length == 12 && node != Ipx.BroadcastNode && !node.StartsWith("0000", StringComparison.Ordinal)
+            ? $"{node[..8]}:{node[8..]}"
+            : node;
+
+    /// <summary>
     /// The 64 bit FNV-1a hash function, folded so that all input bits affect
-    /// the upper bits we use. A simple, well distributing hash is all we need:
-    /// The node address only has to be unique, it is not a secret (for IPv4
-    /// it can be read off address and port directly). Doing it ourselves in
-    /// these few lines keeps the program free of a dependency on OpenSSL,
-    /// which .NET needs under Linux for its cryptographic hash functions.
+    /// the upper bits we use. Used to derive the node prefix from the server
+    /// ID (see <see cref="NodePrefix"/>), where a simple, well distributing
+    /// hash is all we need: the prefix only has to be unique, it is not a
+    /// secret (the server ID is public anyway). It is NOT suited for anything
+    /// cryptographic: every step of it can be reversed. See Federation.Crypto
+    /// for that.
     /// </summary>
     internal static ulong Fnv1a64(ReadOnlySpan<byte> data)
     {
@@ -651,17 +726,18 @@ internal sealed class Server : IDisposable
 
     /// <summary>
     /// Equivalent of get_destination_identifiers() of the Perl version:
-    /// Who has to receive this datagram?
+    /// Who of our own clients has to receive this datagram?
     /// </summary>
     private List<string> GetDestinationIdentifiers(IpxDatagram datagram)
     {
-        return (datagram.Dst.Node == Ipx.BroadcastNode
-                // Broadcasts go to everyone but the sender.
-                ? _clients.Where(entry => entry.Value.Node != datagram.Src.Node)
-                // Rest goes specifically where it is supposed to go.
-                : _clients.Where(entry => entry.Value.Node == datagram.Dst.Node))
-            .Select(entry => entry.Key)
-            .ToList();
+        if (datagram.Dst.Node == Ipx.BroadcastNode) {
+            // Broadcasts go to everyone but the sender.
+            return _clients.Where(entry => entry.Value.Node != datagram.Src.Node)
+                           .Select(entry => entry.Key)
+                           .ToList();
+        }
+        // Rest goes specifically where it is supposed to go.
+        return _nodeIndex.TryGetValue(datagram.Dst.Node, out string? identifier) ? [identifier] : [];
     }
 
     /// <summary>
@@ -771,7 +847,7 @@ internal sealed class Server : IDisposable
         if (_disconnectAllRequested) {
             _disconnectAllRequested = false;
             _log.Both(LogLevel.Notice, "Caught SIGHUP, disconnecting all clients");
-            _clients.Clear();
+            RemoveAllClients();
         }
 
         if (_clientListRequested) {

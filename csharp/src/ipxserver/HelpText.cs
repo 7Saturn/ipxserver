@@ -63,6 +63,38 @@ internal static class HelpText
             -n, --no-fork
                 Additionally log to STDERR. (This program never forks, the
                 name of the option is kept for compatibility.)
+
+        Federation (several servers whose clients see each other, see README):
+            --server-id=name
+                This server's ID within the federation (up to 64 characters,
+                no spaces, e.g. the host name). Required with --peers.
+
+            --peers=file
+                The partner file: one line per partner server with its server
+                ID, host name or IP address, TCP federation port and pair
+                secret. Without this option there is no federation.
+
+            --fed-port=num
+                TCP port for connections of partner servers (default: same as
+                the UDP port given with -p).
+
+            --node-prefix=hex
+                The first 4 bytes of every client node address, as 8 hex
+                digits; the first byte even and not 00. Default: derived from
+                the server ID, or 02000000 without one. Only needed if two
+                partners end up with the same prefix.
+
+            --peer-max-nodes=num
+                Most clients a partner may announce (default {Options.DefaultPeerMaxNodes},
+                0 = no limit). The partner's other clients stay invisible.
+
+            --peer-max-rate=num
+                Most packets per second accepted from a partner (default
+                {Options.DefaultPeerMaxRate}, 0 = no limit). Too low: the partner's players lag;
+                too high: a faulty partner can flood the own clients.
+
+            --generate-secret
+                Print a new pair secret for the partner file and exit.
         """;
 
     /// <summary>Complete manual, shown for --man.</summary>
@@ -110,6 +142,8 @@ internal static class HelpText
             4   The log file could not be opened.
 
             5   A log file line could not be written.
+
+            6   The partner file (--peers) could not be read or is faulty.
 
             99  Unexpected internal error (a bug, please report it).
 

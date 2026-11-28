@@ -21,6 +21,12 @@ Type=simple
 # Without -n the messages go to syslog, which under systemd is the journal:
 #   journalctl -u ipxserver
 ExecStart=/usr/local/bin/ipxserver --logfile=/var/log/ipxserver/ipxserver.log
+# Federation (see README, "Federation of several servers"): the partner file
+# contains the pair secrets. systemd hands it over as a credential, readable
+# for this service only; %d is the directory it is put in. Replace the
+# ExecStart= line above by these two lines and adapt the server ID:
+#LoadCredential=peers:/etc/ipxserver/peers.conf
+#ExecStart=/usr/local/bin/ipxserver --logfile=/var/log/ipxserver/ipxserver.log --server-id=ipx.example.org --peers=%d/peers
 Restart=on-failure
 RestartSec=5
 

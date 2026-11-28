@@ -29,9 +29,13 @@
 //   Privileges.cs   Dropping root privileges (Unix)
 //   IpxDatagram.cs  IPX constants, packet decoding/encoding, client record
 //   Server.cs       Sockets, main loop and all of the actual server logic
+//   Server.Federation.cs   The federation part of the main loop
+//   NodePrefix.cs   Node prefix of a server (first 4 bytes of the client nodes)
+//   Federation/     Partner servers: protocol, threads, cryptography
 // ---------------------------------------------------------------------------
 
 using System.Runtime.InteropServices;
+using IpxServer.Federation;
 
 namespace IpxServer;
 
@@ -89,6 +93,11 @@ internal static class Program
             if (server.BoundPort6 != 0) {
                 log.Both(LogLevel.Notice, $"Listening on UDP port {server.BoundPort6} (IPv6)");
             }
+            log.FileLog($"Node prefix: {server.NodePrefixHex}");
+
+            // The federation's TCP port is opened here as well, before the
+            // root privileges are dropped (it may be below 1024, too).
+            using FederationHub? federation = CreateFederation(opts, server, log);
 
             // After creating the sockets and opening the log file,
             // we no longer need to run as root
@@ -96,7 +105,11 @@ internal static class Program
 
             using var signals = RegisterSignalHandlers(server);
 
+            federation?.Start(server.BoundPort4, server.BoundPort6);
             server.Run();
+            // Say goodbye to the partners. On Windows the process may be
+            // killed 3 seconds after the shutdown signal, see OnShutdownSignal.
+            federation?.Shutdown(TimeSpan.FromSeconds(2));
 
             log.Syslog(LogLevel.Notice, "exited");
             log.FileLog("##### Exited Regularly #####");
@@ -116,6 +129,40 @@ internal static class Program
             log?.Dispose();
             s_mainFinished.Set();
         }
+    }
+
+    /// <summary>
+    /// Sets up the federation if a partner file is given (--peers), and
+    /// opens its listening sockets. Returns null without federation.
+    /// </summary>
+    private static FederationHub? CreateFederation(Options opts, Server server, Log log)
+    {
+        if (opts.PeersFile == null) {
+            return null;
+        }
+        List<PeerEntry> peers = PeerConfig.Load(opts.PeersFile, opts.ServerId!);
+        var settings = new FederationSettings(
+            opts.ServerId!,
+            NodePrefix.Effective(opts),
+            opts.FedPort,
+            ListenIpv4: !opts.Ipv6Only,
+            ListenIpv6: !opts.Ipv4Only,
+            peers);
+        var federation = new FederationHub(settings, log);
+        try
+        {
+            federation.OpenListeners();
+        }
+        catch
+        {
+            federation.Dispose();
+            throw;
+        }
+        server.AttachFederation(federation);
+        log.Both(LogLevel.Notice,
+                 $"Federation: server ID {opts.ServerId}, node prefix {server.NodePrefixHex},"
+                 + $" {peers.Count} partner(s), TCP port {opts.FedPort}");
+        return federation;
     }
 
     /// <summary>

@@ -59,6 +59,13 @@ internal sealed class Log : IDisposable
     private Socket? _syslogSocket;
 
     /// <summary>
+    /// Serialises all output. Since the federation (see Federation/) the main
+    /// loop is not the only thread which logs: every partner link has a
+    /// thread of its own, and their lines must not get mixed up.
+    /// </summary>
+    private readonly Lock _lock = new();
+
+    /// <summary>
     /// Messages up to this level are passed on, the rest is dropped. This is
     /// the equivalent of setlogmask(LOG_UPTO(...)).
     /// </summary>
@@ -166,6 +173,14 @@ internal sealed class Log : IDisposable
         if (level > MaxLevel) {
             return;
         }
+        lock (_lock)
+        {
+            SyslogUnlocked(level, message);
+        }
+    }
+
+    private void SyslogUnlocked(LogLevel level, string message)
+    {
         SyslogObserver?.Invoke(level, message);
 
         string tag = $"{Ident}[{Environment.ProcessId}]";
@@ -199,6 +214,14 @@ internal sealed class Log : IDisposable
     /// </summary>
     public void FileLog(string message)
     {
+        lock (_lock)
+        {
+            FileLogUnlocked(message);
+        }
+    }
+
+    private void FileLogUnlocked(string message)
+    {
         if (_logFileHandle == null) {
             return;
         }
@@ -225,6 +248,14 @@ internal sealed class Log : IDisposable
 
     /// <summary>Equivalent of close_log_file() of the Perl version (plus closelog()).</summary>
     public void Dispose()
+    {
+        lock (_lock)
+        {
+            DisposeUnlocked();
+        }
+    }
+
+    private void DisposeUnlocked()
     {
         try
         {

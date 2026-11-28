@@ -10,10 +10,11 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using IpxServer.Federation;
 
 namespace IpxServer.Tests;
 
-internal static class Tests
+internal static partial class Tests
 {
     // ------------------------------------------------------------------
     // Minimal test framework
@@ -29,7 +30,8 @@ internal static class Tests
         Run(nameof(VerbosityLevel), VerbosityLevel);
         Run(nameof(NumberFormat), NumberFormat);
         Run(nameof(DatagramDecoding), DatagramDecoding);
-        Run(nameof(Ipv6NodeAssignment), Ipv6NodeAssignment);
+        Run(nameof(NodeAssignment), NodeAssignment);
+        Run(nameof(NodePrefixRules), NodePrefixRules);
         Run(nameof(Ipv6SizeLimit), Ipv6SizeLimit);
         Run(nameof(Ipv4Switching), Ipv4Switching);
         Run(nameof(BadPacketsAreDropped), BadPacketsAreDropped);
@@ -37,6 +39,7 @@ internal static class Tests
         Run(nameof(SignalsAreHandledWithoutTraffic), SignalsAreHandledWithoutTraffic);
         Run(nameof(PortInUseIsSocketFault), PortInUseIsSocketFault);
         Run(nameof(Ipv6AndMixedSwitching), Ipv6AndMixedSwitching);
+        RunFederationTests();
 
         Console.WriteLine(s_failed == 0 ? "\nAll tests passed." : $"\n{s_failed} test(s) FAILED.");
         return s_failed == 0 ? 0 : 1;
@@ -190,7 +193,11 @@ internal static class Tests
     /// The node assignment for IPv6 clients, tested without sockets so it also
     /// runs on machines without IPv6.
     /// </summary>
-    private static void Ipv6NodeAssignment()
+    /// <summary>
+    /// Nodes are the server's node prefix followed by a counter, for IPv4 and
+    /// IPv6 clients alike (see Server.AssignNode).
+    /// </summary>
+    private static void NodeAssignment()
     {
         using var env = new TestServer(openSockets: false);
         var a = new IPEndPoint(IPAddress.Parse("2001:db8::1"), 40000);
@@ -201,16 +208,10 @@ internal static class Tests
             env.Server.HandlePacket(endPoint, RegistrationPacket(), 1000);
         }
         Equal(3, env.Server.ClientCount, "three clients registered");
-        Check(env.Logged("[192.168.0.2] registered client c0a80002e4fb"),
-              "IPv4 node is address + port, as in the Perl version");
-
-        List<string> v6Nodes = env.LogLines
-            .Where(line => line.Contains("[2001:db8::1] registered client "))
-            .Select(line => line[^12..])
-            .ToList();
-        Equal(2, v6Nodes.Count, "two IPv6 registrations logged");
-        Check(v6Nodes.All(node => node.StartsWith("fd")), "IPv6 nodes start with fd");
-        Check(v6Nodes[0] != v6Nodes[1], "different ports give different nodes");
+        Equal(NodePrefix.Default, env.Server.NodePrefixHex, "default prefix without server ID");
+        Check(env.Logged("[2001:db8::1] registered client 02000000:0001"), "first node");
+        Check(env.Logged("[2001:db8::1] registered client 02000000:0002"), "second node");
+        Check(env.Logged("[192.168.0.2] registered client 02000000:0003"), "third node, IPv4 alike");
 
         // A second registration from the same address and port is refused.
         env.Server.HandlePacket(a, RegistrationPacket(), 1001);
@@ -218,9 +219,26 @@ internal static class Tests
         Check(env.Logged("[[2001:db8::1]:40000] re-registration"), "re-registration is logged");
     }
 
-    // ------------------------------------------------------------------
-    // Integration tests
-    // ------------------------------------------------------------------
+    /// <summary>Rules for the node prefix (see NodePrefix).</summary>
+    private static void NodePrefixRules()
+    {
+        Equal("02000000", Convert.ToHexStringLower(NodePrefix.Effective(Options.Parse([]))), "default");
+        Equal("4a02c3f1", Convert.ToHexStringLower(NodePrefix.Effective(Options.Parse(["--node-prefix", "4A02C3F1"]))),
+              "--node-prefix wins");
+        byte[] derived = NodePrefix.Derive("ipx.example.org");
+        Check(derived.SequenceEqual(NodePrefix.Derive("ipx.example.org")), "the same ID gives the same prefix");
+        Check(!derived.SequenceEqual(NodePrefix.Derive("ipx.example.net")), "different IDs give different prefixes");
+        for (int i = 0; i < 2000; i++)
+        {
+            byte first = NodePrefix.Derive($"server-{i}")[0];
+            Check(first != 0 && (first & 1) == 0, $"derived prefix {i} follows the rules");
+        }
+        Check(NodePrefix.IsValid("4a02c3f1"), "valid prefix");
+        Check(!NodePrefix.IsValid("00112233"), "first byte 00 is reserved");
+        Check(!NodePrefix.IsValid("4b02c3f1"), "odd first byte (group bit) is refused");
+        Check(!NodePrefix.IsValid("4a02c3"), "too short");
+        Check(!NodePrefix.IsValid("4a02c3fg"), "not hex");
+    }
 
     /// <summary>
     /// IPv6 clients send and receive IPX packets of at most 1232 bytes (see
@@ -234,8 +252,8 @@ internal static class Tests
         var v6 = new IPEndPoint(IPAddress.Parse("2001:db8::1"), 40000);
         env.Server.HandlePacket(v4, RegistrationPacket(), 1000);
         env.Server.HandlePacket(v6, RegistrationPacket(), 1000);
-        const string v4Node = "c0a80002e4fb";
-        string v6Node = env.LogLines.Single(line => line.Contains("[2001:db8::1] registered client "))[^12..];
+        string v4Node = NodeFromLog(env, "[192.168.0.2] registered client ");
+        string v6Node = NodeFromLog(env, "[2001:db8::1] registered client ");
 
         byte[] Packet(string dst, string src, int size) =>
             MakePacket(dst, 0x4000, src, 0x4000, new byte[size - Ipx.HeaderLength]);
@@ -272,9 +290,9 @@ internal static class Tests
         b.Register();
         c.Register();
 
-        // 127.0.0.1 + port, e.g. 7f000001e4fb
-        string expectedNode = "7f000001" + a.LocalPort.ToString("x4");
-        Equal(expectedNode, a.Node, "IPv4 node address");
+        // Prefix + counter.
+        Equal(NodePrefix.Default + "0001", a.Node, "node of the first client");
+        Equal(NodePrefix.Default + "0002", b.Node, "node of the second client");
         Equal("00000000" + env.Server.BoundPort4.ToString("x4"), env.Server.IpxSrvNode, "server node");
 
         // Directed packet: only the addressee gets it.
@@ -430,7 +448,8 @@ internal static class Tests
         v4.Register();
         v6a.Register();
         v6b.Register();
-        Check(v6a.Node.StartsWith("fd") && v6b.Node.StartsWith("fd"), "IPv6 nodes start with fd");
+        Check(v6a.Node.StartsWith(NodePrefix.Default) && v6b.Node.StartsWith(NodePrefix.Default),
+              "IPv6 nodes carry the server's prefix");
         Check(v6a.Node != v6b.Node, "IPv6 nodes are unique");
 
         // IPv6 -> IPv6
@@ -457,6 +476,10 @@ internal static class Tests
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    /// <summary>The node of a registration logged with the given text, as 12 hex digits.</summary>
+    private static string NodeFromLog(TestServer env, string logged) =>
+        env.LogLines.Single(line => line.Contains(logged))[^13..].Replace(":", "");
 
     /// <summary>Builds an IPX packet (network numbers are always 0).</summary>
     private static byte[] MakePacket(string dstNode, ushort dstSock, string srcNode, ushort srcSock,
@@ -507,8 +530,12 @@ internal static class Tests
         }
         private long _timeOffset;
 
+        /// <summary>The federation, if the server was started with partners.</summary>
+        public FederationHub? Federation { get; }
+
         public TestServer(bool openSockets = true, long idle = 1800, int? port4 = null,
-                          bool ipv4Only = false)
+                          bool ipv4Only = false, Action<Options>? configure = null,
+                          IReadOnlyList<PeerEntry>? peers = null)
         {
             var opts = new Options
             {
@@ -519,6 +546,7 @@ internal static class Tests
             if (Socket.OSSupportsIPv6 && !ipv4Only) {
                 opts.Port6Option = FreePort(AddressFamily.InterNetworkV6);
             }
+            configure?.Invoke(opts);
             _log = new Log(_logFile, 0, verbose: 2, quiet: 0, logToStderr: false, useSyslog: false)
             {
                 SyslogObserver = (_, message) =>
@@ -537,6 +565,15 @@ internal static class Tests
             try
             {
                 Server.OpenSockets();
+                if (peers != null) {
+                    var settings = new FederationSettings(opts.ServerId!, NodePrefix.Effective(opts), opts.FedPort,
+                                                          ListenIpv4: !opts.Ipv6Only, ListenIpv6: !opts.Ipv4Only,
+                                                          peers);
+                    Federation = new FederationHub(settings, _log);
+                    Federation.OpenListeners();
+                    Server.AttachFederation(Federation);
+                    Federation.Start(Server.BoundPort4, Server.BoundPort6);
+                }
             }
             catch
             {
@@ -563,10 +600,18 @@ internal static class Tests
 
         public bool WaitForExit(int milliseconds) => _thread == null || _thread.Join(milliseconds);
 
-        public void Dispose()
+        /// <summary>Stops the main loop and says goodbye to the partners, like Program.Main.</summary>
+        public void Stop()
         {
             Server.RequestShutdown("TERM");
             _thread?.Join(5000);
+            Federation?.Shutdown(TimeSpan.FromSeconds(2));
+        }
+
+        public void Dispose()
+        {
+            Stop();
+            Federation?.Dispose();
             Server.Dispose();
             _log.Dispose();
             File.Delete(_logFile);

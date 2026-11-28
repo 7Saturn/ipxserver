@@ -25,6 +25,8 @@ internal enum ExitCode
     CannotOpenLogFile = 4,
     /// <summary>A log file line could not be written.</summary>
     CannotWriteToLog = 5,
+    /// <summary>The partner file (--peers) could not be read or is faulty.</summary>
+    PeerConfigFault = 6,
 }
 
 /// <summary>
@@ -93,6 +95,35 @@ internal sealed class Options
 
     /// <summary>-L: path of the log file. Null means the platform default.</summary>
     public string? LogFile { get; set; }
+
+    // Federation (see README.md, "Federation")
+
+    /// <summary>The default of --peer-max-nodes.</summary>
+    public const int DefaultPeerMaxNodes = 4096;
+
+    /// <summary>The default of --peer-max-rate.</summary>
+    public const int DefaultPeerMaxRate = 2000;
+
+    /// <summary>--server-id: this server's ID within a federation.</summary>
+    public string? ServerId { get; set; }
+
+    /// <summary>--node-prefix: the node prefix (8 hex digits), overriding the derived one.</summary>
+    public string? NodePrefix { get; set; }
+
+    /// <summary>--fed-port: TCP port for incoming partner connections. Null: same as the UDP port.</summary>
+    public int? FedPortOption { get; set; }
+
+    /// <summary>The effective federation port.</summary>
+    public int FedPort => FedPortOption ?? (Ipv6Only ? Port6 : Port);
+
+    /// <summary>--peers: the partner file. Null means no federation.</summary>
+    public string? PeersFile { get; set; }
+
+    /// <summary>--peer-max-nodes: most clients a partner may announce, 0 = no limit.</summary>
+    public int PeerMaxNodes { get; set; } = DefaultPeerMaxNodes;
+
+    /// <summary>--peer-max-rate: most relay packets per second from a partner, 0 = no limit.</summary>
+    public int PeerMaxRate { get; set; } = DefaultPeerMaxRate;
 
     /// <summary>The version of this program, taken from the assembly (see Directory.Build.props).</summary>
     public static string Version { get; } =
@@ -190,6 +221,34 @@ internal sealed class Options
                 case "-L" or "--logfile":
                     opts.LogFile = NextValue();
                     break;
+                case "--server-id":
+                    opts.ServerId = NextValue();
+                    break;
+                case "--node-prefix":
+                    opts.NodePrefix = NextValue().ToLowerInvariant();
+                    break;
+                case "--fed-port":
+                    opts.FedPortOption = (int)ParseNumber(arg, NextValue());
+                    break;
+                case "--peers":
+                    opts.PeersFile = NextValue();
+                    break;
+                case "--peer-max-nodes":
+                    opts.PeerMaxNodes = (int)ParseNumber(arg, NextValue());
+                    break;
+                case "--peer-max-rate":
+                    opts.PeerMaxRate = (int)ParseNumber(arg, NextValue());
+                    break;
+                case "--generate-secret":
+                    if (inlineValue != null) {
+                        throw Fault($"Option {arg} does not take an argument");
+                    }
+                    // A new pair secret for the partner file, printed on the
+                    // console only. The server never writes it anywhere
+                    // itself: the operator enters it, so the file can stay
+                    // protected against changes. See Federation.Crypto for
+                    // where the randomness comes from.
+                    throw new ProperExitException(ExitCode.AllOk, Federation.Crypto.NewSecret());
 
                 case "-v" or "-q" or "-n" or "--no-fork" or "-4" or "--ipv4-only"
                     or "-6" or "--ipv6-only":
@@ -255,6 +314,28 @@ internal sealed class Options
             throw new ProperExitException(
                 ExitCode.CliParameterFault,
                 "Options -4 and -6 exclude each other. Omit both to serve IPv4 and IPv6.");
+        }
+        if (ServerId != null && !Federation.PeerConfig.IsValidServerId(ServerId)) {
+            throw new ProperExitException(
+                ExitCode.CliParameterFault,
+                $"Invalid server ID (1 to {Federation.PeerConfig.MaxServerIdLength} printable characters, no spaces)");
+        }
+        if (NodePrefix != null && !IpxServer.NodePrefix.IsValid(NodePrefix)) {
+            throw new ProperExitException(
+                ExitCode.CliParameterFault,
+                "Invalid node prefix (8 hex digits, the first byte even and not 00, e.g. 4a02c3f1)");
+        }
+        if (FedPort is <= 0 or >= 65536) {
+            throw new ProperExitException(
+                ExitCode.CliParameterFault, "Invalid federation port (0 < n < 65536)");
+        }
+        if (PeersFile != null && ServerId == null) {
+            throw new ProperExitException(
+                ExitCode.CliParameterFault, "Option --peers requires --server-id");
+        }
+        if (PeerMaxNodes < 0 || PeerMaxRate < 0) {
+            throw new ProperExitException(
+                ExitCode.CliParameterFault, "Invalid partner limit (n >= 0, 0 = no limit)");
         }
         if (Idle <= 0) {
             // The Perl version accepted nonsense here, which removed every

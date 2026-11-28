@@ -18,6 +18,11 @@ its Perl counterpart in a comment. Two things were changed on purpose:
   ports can be chosen independently (`-p` and `-P`). All clients are in the
   same IPX network, so an IPv4 client and an IPv6 client can play together.
 
+Beyond the Perl script, several servers can be joined into a **federation**:
+each server serves the clients near it, and clients of all servers see each
+other as if they were on one server. See
+[Federation of several servers](#federation-of-several-servers).
+
 All other deviations are listed in [Differences to the Perl version](#differences-to-the-perl-version).
 Changes between versions of the port are recorded in [CHANGELOG.md](CHANGELOG.md).
 
@@ -28,8 +33,9 @@ Changes between versions of the port are recorded in [CHANGELOG.md](CHANGELOG.md
 3. [Building](#building)
 4. [Automatic releases with GitHub Actions](#automatic-releases-with-github-actions)
 5. [Running the server](#running-the-server)
-6. [Port 213 on Linux without running as root](#port-213-on-linux-without-running-as-root)
-7. [Differences to the Perl version](#differences-to-the-perl-version)
+6. [Federation of several servers](#federation-of-several-servers)
+7. [Port 213 on Linux without running as root](#port-213-on-linux-without-running-as-root)
+8. [Differences to the Perl version](#differences-to-the-perl-version)
 
 ## Repository layout
 
@@ -51,7 +57,17 @@ csharp/
     Log.cs                        log file and syslog
     Privileges.cs                 dropping root privileges (Unix)
     IpxDatagram.cs                IPX constants, packet decoding, client record
+    NodePrefix.cs                 node prefix of the server (first 4 bytes of client nodes)
     Server.cs                     sockets, main loop, all of the server logic
+    Server.Federation.cs          the federation part of the main loop
+    Federation/                   partner servers
+      FederationHub.cs              threads, events and commands, wake-up socket
+      PeerLink.cs                   one thread per partner: connection, heartbeat, reconnecting
+      Listener.cs                   accept thread, pre-filter, handshakes
+      ControlProtocol.cs            TCP messages and handshake
+      LinkPackets.cs                UDP probes and fragments
+      PeerConfig.cs                 partner file
+      Crypto.cs                     SHA-256, HMAC-SHA256, random numbers
   tests/ipxserver.Tests/        unit and integration tests
 ```
 
@@ -242,6 +258,16 @@ ipxserver [options]
 | `-u user`, `--user=user` | Unix: user to switch to when started as root (default `nobody`) |
 | `-l num`, `--log=num` | Unix: syslog facility `local0`…`local7` (default 0) |
 | `-h`, `--man`, `-V` | help, manual, version |
+| `--server-id=name` | federation: this server's ID |
+| `--peers=file` | federation: the partner file; without it there is no federation |
+| `--fed-port=num` | federation: TCP port for partner connections (default: same as `-p`) |
+| `--node-prefix=hex8` | node prefix, overriding the one derived from the server ID |
+| `--peer-max-nodes=num` | federation: most clients a partner may announce (default 4096, 0 = no limit) |
+| `--peer-max-rate=num` | federation: most packets per second from a partner (default 2000, 0 = no limit) |
+| `--generate-secret` | print a new pair secret for the partner file and exit |
+
+The federation options are explained in
+[Federation of several servers](#federation-of-several-servers).
 
 A quick trial on any system, without special rights:
 
@@ -272,7 +298,19 @@ go to the terminal (stderr) instead.
 
 **Exit codes.** 0 = regular end, 1 = a socket could not be opened, 2 = faulty
 command line, 4 = log file could not be opened, 5 = log file could not be
-written, 99 = unexpected internal error.
+written, 6 = partner file could not be read or is faulty, 99 = unexpected
+internal error.
+
+**Node addresses.** Every client gets an IPX node address of 6 bytes: the
+server's node prefix (4 bytes) and a counter (2 bytes). The log shows them as
+`prefix:counter`, e.g. `02000000:0007`. Without federation the prefix is the
+fixed `02000000`. For the clients this makes no difference: DOSBox and
+IPXWrapper take whatever node the server assigns, send everything to the
+server and never use the node as an address. Only DOSBox's `IPXNET PING`
+prints nodes as if they were IP address and port, so it shows made-up
+addresses there. The counter skips nodes in use; a node which just became free
+is handed out again only after 65536 further registrations. Other clients
+cannot read anybody's IP address from a node.
 
 ### Windows
 
@@ -281,6 +319,12 @@ written, 99 = unexpected internal error.
 
    ```
    netsh advfirewall firewall add rule name="ipxserver" dir=in action=allow protocol=UDP localport=213
+   ```
+
+   For a federation, allow the TCP federation port, too:
+
+   ```
+   netsh advfirewall firewall add rule name="ipxserver federation" dir=in action=allow protocol=TCP localport=213
    ```
 
 3. Start it: `ipxserver.exe -n`. Windows has no restriction on ports below
@@ -320,17 +364,251 @@ sudo systemctl stop ipxserver
 ```
 
 Options are added to the `ExecStart=` line of the unit. If a firewall is
-active, open the UDP port(s), e.g. `sudo ufw allow 213/udp`.
+active, open the UDP port(s), e.g. `sudo ufw allow 213/udp`, and for a
+federation the TCP federation port as well, e.g. `sudo ufw allow 213/tcp`.
 
 Without systemd the signals are sent with `pkill -USR1 ipxserver`,
 `pkill -HUP ipxserver` and `pkill ipxserver`. They take effect within one
 second.
 
+## Federation of several servers
+
+A single server for everybody means long ways for those far away. Several
+independent servers split the players: clients of one server cannot see those
+of another. A federation combines the advantages. Each server serves the
+clients near it, and the servers pass packets between their clients, so that
+everybody sees everybody, as if they were all on one server. The clients notice
+nothing of this, except perhaps in the ping times. Nothing has to be changed on
+the clients.
+
+### Rules and requirements
+
+* **Every server is solely responsible for its own clients.** It registers
+  them, removes them after the idle time (`-i`), and tells its partners only
+  about these changes: new client, client removed, or the complete list after
+  a (re)connect. The partners keep a mirror list, so they know which clients
+  the other side has. They never time out foreign clients themselves.
+* **No routing.** Between two clients there are at most two servers, their
+  home servers. What a server receives from a partner, it delivers to its own
+  clients only, never to another partner. Loops are therefore impossible.
+* **Full mesh.** Clients only see clients of servers which are directly paired
+  with their own. With the pairs A–B and B–C but not A–C, clients of A and C
+  do not see each other (while clients of B see everybody). So every server
+  should be paired with every other one.
+* **Reachable from outside.** Every server must be reachable from outside on
+  its UDP port and on its TCP federation port (port forwarding, firewall).
+  Techniques to get through NAT without port forwarding (hole punching) are
+  not supported.
+* **Mutual consent.** Two servers only cooperate if both list each other in
+  their partner files, with the same pair secret. Nobody can join a server to
+  someone else's federation just by connecting to it.
+
+### Setting up a pair
+
+The example pairs `ipx-eu.example.org` and `ipx-us.example.org`.
+
+1. One of the two operators creates a pair secret and passes it to the other
+   one (on a confidential way):
+
+   ```
+   ipxserver --generate-secret
+   ```
+
+   The secret is printed on the console only; the server never writes it
+   anywhere. Each pair of servers gets a secret of its own.
+
+2. Both create a partner file, one line per partner: server ID, host (name or
+   IP address), TCP federation port, pair secret. `#` starts a comment.
+
+   On `ipx-eu`:
+
+   ```
+   # server-id           host                 port  pair secret
+   ipx-us.example.org    ipx-us.example.org   213   3f1c9a2e-7b44-4d0e-9c61-5a8e2f0d7b13  # US server, operator Bob
+   ```
+
+   On `ipx-us` the same with `ipx-eu.example.org`. The server ID in the file
+   must be exactly what the partner gives as `--server-id`. Any short name
+   without spaces works; the host name is a good choice.
+
+3. Both start their server with ID and partner file:
+
+   ```
+   ipxserver --server-id ipx-eu.example.org --peers /etc/ipxserver/peers.conf
+   ```
+
+4. Both open the TCP federation port (by default the same number as the UDP
+   port, `--fed-port` sets another one) in the firewall and, if needed, the
+   port forwarding.
+
+The log shows the result: `[peer ipx-us.example.org] connected …`, then
+`UDP path established, game traffic flows`.
+
+**Protecting the partner file.** It contains the secrets. The server only reads
+it. On Windows restrict it to the administrators and the account of the
+service. The systemd unit runs the service as a throw-away user
+(`DynamicUser=yes`), so "only root may read it" would lock out the service
+itself. Hand it over as a credential instead; systemd makes it readable for the
+service only:
+
+```
+LoadCredential=peers:/etc/ipxserver/peers.conf
+ExecStart=/usr/local/bin/ipxserver --server-id ipx-eu.example.org --peers=%d/peers
+```
+
+`%d` is the directory systemd puts the credentials in. The included unit file
+has these lines as a comment. Changes to the partner file take effect at the
+next start of the server.
+
+### Who is accepted as partner
+
+An incoming connection has to pass two checks:
+
+1. **Pre-filter.** The server ID it claims must be in the partner file, and the
+   connection must come from that partner's address. For an IP address in the
+   file the address must match. For a host name, the name is resolved (A and
+   AAAA records), and the address must be one of the results; on a mismatch
+   the name is resolved once more, in case a dynamic address just changed.
+   Reverse DNS is not used: anyone can make the reverse entry of their own IP
+   address say any name. A connection failing this check is closed without a
+   word, so that strangers cannot find out which IDs exist.
+2. **Handshake.** Both servers prove that they know the pair secret, without
+   ever sending it. Each sends a random number, the other one answers with a
+   cryptographic checksum (HMAC-SHA256) over secret, both random numbers, both
+   server IDs and its role. Only if both answers are right does the connection
+   count. The pre-filter alone would not be enough: an address can change
+   hands, a DNS entry can be hijacked.
+
+The UDP side of the link is protected separately, see below.
+
+### Node addresses in a federation
+
+The node prefix (first 4 bytes of every client node) tells which server a
+client belongs to, so it must be unique in the federation. It is derived from
+the server ID; with about 2.1 billion possible values a collision is
+practically ruled out (about 0.0002 % with 100 servers). Should two partners
+end up with the same prefix anyway, the link is refused with
+`node prefix … is used by both servers` in the log. As the same server ID
+always gives the same prefix, the conflict stays until one of the two
+operators sets another prefix with `--node-prefix` (8 hex digits, the first
+byte even and not `00`, e.g. `4a02c3f1`).
+
+A client which moves to another server of the federation simply gets a node
+with that server's prefix there. Its old entry runs out on the old server
+after the idle time. Nodes of different servers can never collide.
+
+### Limits per partner
+
+Two limits protect the own clients from a faulty or malicious partner. Both
+apply per partner; `0` switches a limit off.
+
+* **`--peer-max-nodes`** (default 4096): the most clients a partner may
+  announce. Announcements beyond the limit are ignored, which is logged once
+  per link. The partner's surplus clients are invisible to the own clients:
+  they cannot see their games, and packets from them are dropped.
+* **`--peer-max-rate`** (default 2000): the most packets per second accepted
+  from a partner, counted over all of its clients (a broadcast counts once).
+  Short peaks up to the amount of one second are allowed; everything above is
+  dropped. The number of dropped packets is logged at most once a minute per
+  link.
+
+What changing them means:
+
+* **Too low:** game traffic of the partner's clients is lost. In the game this
+  shows as stuttering, lag or dropped connections, for the players on the
+  other server only. Look for `more than … packets/s` or `announces more than
+  … clients` in the log.
+* **Too high or `0`:** a partner which runs amok, or whose operator means
+  harm, can flood your clients and your upload bandwidth.
+* **Estimate:** with k clients on the partner's side, m on yours and r packets
+  per second each player sends to each other one, the partner sends about
+  k × m × r packets per second. Four plus four players with 35 packets per
+  second make 560. The default leaves plenty of room for that; raise it for
+  big events with many players on both sides.
+
+### Packet size on IPv6 links
+
+Over IPv6 no packet ever needs IP fragmentation: IPv6 routers do not fragment,
+and many firewalls drop fragments or the messages a sender needs to fragment
+on its own. Every UDP packet between two servers connected via IPv6 is
+therefore at most 1232 bytes (the IPv6 minimum MTU of 1280 bytes minus the
+headers). Bigger IPX packets (up to 1452 bytes from IPv4 clients) are split by
+the sending server into two parts and put together again by the receiving
+server. Over IPv4 links packets are sent as they are. (For IPv6 clients the
+same limit applies, see "Packet size" under
+[Running the server](#running-the-server).)
+
+### What happens when
+
+| Situation | Behaviour |
+| --- | --- |
+| Server starts | It connects to all partners. If both dial each other at the same time, the connection opened by the server with the smaller server ID stays (on both sides alike). |
+| Partner not reachable | Retries after 5 s, then doubling up to 5 minutes, with some random spread. The first failure is logged, the retries only go to the syslog. |
+| Connection breaks down without notice (network down, partner frozen) | Detected after at most 15 s without any message (heartbeats every 5 s). The partner's clients disappear from the own clients' view, both sides retry as above, and after the reconnect each sends its complete client list. |
+| Partner shuts down regularly | It says goodbye (BYE). The link ends at once; no retries, the partner connects again when it is back. |
+| Partner restarts or changes its address | Its new connection replaces the old one right away. |
+| UDP path broken while TCP still works | Each server sends probes over UDP (every second until the partner confirmed, then every 30 s). After 90 s without a valid probe the partner is told, and it probes every second again. |
+| All links break down within 15 s | Logged as a hint that the server's own network connection may be the problem. |
+
+The own clients keep their registration and their node throughout. Only the
+view on the partner's clients is interrupted, typically for about 15 seconds
+plus the time to reconnect.
+
+### Security
+
+* Only servers which know the pair secret take part (see above).
+* Probes, which tell a server where to send UDP packets to its partner, carry a
+  checksum with a key that is new for every connection, and a counter against
+  replaying them.
+* A partner may only announce clients with its own prefix, and packets are
+  only accepted from the partner's UDP end point and from clients it
+  announced.
+* Not protected: the traffic is not encrypted (game traffic as well as the
+  control messages). Somebody sitting on the line between two servers could
+  read it or take over a connection, and somebody who can forge UDP sender
+  addresses could inject packets in the name of a partner's clients. That is
+  the same level of protection as between clients and server.
+* Every operator of a partner server sees all broadcasts of the federation and
+  all packets to its own clients. Whoever puts a server into the partner file
+  trusts its operator.
+
+The cryptography (SHA-256, HMAC-SHA256) is implemented in the server itself,
+and the random numbers come from `Guid.NewGuid()`. This keeps the program free
+of a dependency on OpenSSL, which .NET would otherwise load on Linux. See
+`Federation/Crypto.cs` for the reasoning.
+
+### How it works inside
+
+For developers; the details are in the comments of the files in
+`src/ipxserver/Federation/` and in `Server.Federation.cs`.
+
+* **Threads.** The main loop stays the only owner of all tables and never
+  blocks; all game traffic and the probes go through its UDP sockets. Each
+  partner has a thread of its own for the TCP connection, so a hanging partner
+  can only stall its own thread. An accept thread takes incoming connections
+  and runs every handshake in a short-lived thread. The threads only exchange
+  messages: partner threads queue events for the main loop and wake it up
+  through a loopback UDP socket in its `Select()` list; the main loop queues
+  commands for the partner threads.
+* **TCP control connection**, one per pair: handshake, then `LINK_PARAMS`
+  (node prefix, probe ID, UDP ports), `FULL_SYNC`, `REG`, `UNREG`,
+  `UDP_LEARNED`, `UDP_LOST`, `HEARTBEAT`, `BYE`, `ERROR`. Frames: 2 bytes
+  length, 1 byte type, payload.
+* **UDP.** Relay packets are the clients' IPX packets, unchanged. A server
+  learns its partner's UDP end point from the partner's probes, from the
+  address they actually arrive from, so that NAT routers rewriting ports do not
+  matter. Probes and fragments look like IPX packets with the network number
+  `IPXR`, which clients never use; they are recognised before any client
+  checks.
+
 ## Port 213 on Linux without running as root
 
 On Linux only root may open ports below 1024. The standard port 213 is one of
 them. There are several ways to use it without the server running as root
-permanently. They are listed in the order of recommendation.
+permanently. They are listed in the order of recommendation. Everything here
+applies to the TCP federation port as well, which by default has the same
+number; the server opens it together with the UDP ports, before it drops its
+privileges.
 
 ### 1. systemd grants the one needed privilege (recommended)
 
@@ -408,11 +686,13 @@ Functional changes requested for the port:
   they arrive.
 * IPv6 support with the new options `-P`/`--port6`, `-4` and `-6`. If the
   system has no IPv6 at all, the server logs a warning and serves IPv4 only.
-* IPX node addresses have six bytes. For IPv4 clients they are made of IP
-  address and port, as before (`192.168.0.2:58619` → `c0a80002e4fb`). An IPv6
-  address does not fit; IPv6 clients get `fd` followed by five bytes of a hash
-  of address and port. Such a node can never collide with one of an IPv4
-  client. In the logs IPv6 clients appear as `[address]:port`.
+* IPX node addresses consist of the server's node prefix and a counter
+  (`02000000:0007`) instead of IP address and port (`192.168.0.2:58619` →
+  `c0a80002e4fb`), for IPv4 and IPv6 clients alike, see "Node addresses"
+  under [Running the server](#running-the-server). In the logs IPv6 clients
+  appear as `[address]:port`.
+* Federation of several servers (options `--server-id`, `--peers` and
+  others), see [Federation of several servers](#federation-of-several-servers).
 
 Changes caused by the platform:
 
