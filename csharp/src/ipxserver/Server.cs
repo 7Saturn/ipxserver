@@ -316,7 +316,8 @@ internal sealed class Server : IDisposable
     {
         string srcaddr = src.Address.ToString();
 
-        IpxDatagram? dgrm = IpxDecode(srcaddr, packet);
+        bool viaIpv6 = src.AddressFamily == AddressFamily.InterNetworkV6;
+        IpxDatagram? dgrm = IpxDecode(srcaddr, packet, viaIpv6);
         if (dgrm == null) {
             return;
         }
@@ -477,17 +478,25 @@ internal sealed class Server : IDisposable
     /// Equivalent of ipxDecode() of the Perl version: decodes a UDP payload
     /// into an IPX datagram and checks it for plausibility.
     /// </summary>
+    /// <param name="srcaddr">IP address of the sender, for the log.</param>
+    /// <param name="packet">The UDP payload.</param>
+    /// <param name="viaIpv6">
+    /// Whether the packet came via IPv6, where the smaller maximum size
+    /// <see cref="Ipx.MaxPayloadSizeIpv6"/> applies.
+    /// </param>
     /// <returns>The datagram, or null if the packet has to be dropped.</returns>
-    internal IpxDatagram? IpxDecode(string srcaddr, ReadOnlySpan<byte> packet)
+    internal IpxDatagram? IpxDecode(string srcaddr, ReadOnlySpan<byte> packet, bool viaIpv6 = false)
     {
         if (packet.Length < Ipx.HeaderLength) {
             _log.Syslog(LogLevel.Warning, $"[{srcaddr}] packet too short");
             return null;
         }
-        if (packet.Length > Ipx.MaxPayloadSize) {
+        int maxSize = viaIpv6 ? Ipx.MaxPayloadSizeIpv6 : Ipx.MaxPayloadSize;
+        if (packet.Length > maxSize) {
             // The Perl version cut such packets off at the maximum size, after
             // which they failed the length check below. Same result here.
-            _log.Syslog(LogLevel.Warning, $"[{srcaddr}] packet too long");
+            _log.Syslog(LogLevel.Warning,
+                        $"[{srcaddr}] packet too long ({packet.Length} > {maxSize} bytes)");
             return null;
         }
 
@@ -684,9 +693,25 @@ internal sealed class Server : IDisposable
     private void SockSend(ReadOnlySpan<byte> packet, string recipientIdentifier)
     {
         Client recipient = _clients[recipientIdentifier];
-        Socket? sock = recipient.EndPoint.AddressFamily == AddressFamily.InterNetworkV6
-            ? _sock6
-            : _sock4;
+        bool toIpv6 = recipient.EndPoint.AddressFamily == AddressFamily.InterNetworkV6;
+
+        // A packet from an IPv4 client may be bigger than what is guaranteed
+        // to pass an IPv6 path without fragmentation (see
+        // Ipx.MaxPayloadSizeIpv6 for why). Such a packet is not sent at all
+        // rather than in the hope that the path takes it. Logged once per
+        // client, counted always (shown with the data rates).
+        if (toIpv6 && packet.Length > Ipx.MaxPayloadSizeIpv6) {
+            if (recipient.DroppedTooBigForIpv6 == 0) {
+                _log.Both(LogLevel.Notice,
+                          $"[{recipientIdentifier}] {packet.Length} byte packet not sent:"
+                          + $" IPv6 clients get at most {Ipx.MaxPayloadSizeIpv6} bytes."
+                          + " Logged once per client.");
+            }
+            recipient.DroppedTooBigForIpv6++;
+            return;
+        }
+
+        Socket? sock = toIpv6 ? _sock6 : _sock4;
         if (sock == null) {
             return; // Only possible in tests, which feed packets without sockets.
         }
@@ -797,8 +822,12 @@ internal sealed class Server : IDisposable
         }
         double sentRate = (double)client.Sent / duration;
         double receivedRate = (double)client.Received / duration;
-        return $"sent: {NumberFormat(client.Sent)}byte, {NumberFormat(sentRate)}byte/sec.;"
-               + $" received: {NumberFormat(client.Received)}byte, {NumberFormat(receivedRate)}byte/sec.";
+        string rates = $"sent: {NumberFormat(client.Sent)}byte, {NumberFormat(sentRate)}byte/sec.;"
+                       + $" received: {NumberFormat(client.Received)}byte, {NumberFormat(receivedRate)}byte/sec.";
+        if (client.DroppedTooBigForIpv6 == 0) {
+            return rates;
+        }
+        return $"{rates}; not sent as too big for IPv6: {client.DroppedTooBigForIpv6}";
     }
 
     /// <summary>

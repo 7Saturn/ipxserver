@@ -30,6 +30,7 @@ internal static class Tests
         Run(nameof(NumberFormat), NumberFormat);
         Run(nameof(DatagramDecoding), DatagramDecoding);
         Run(nameof(Ipv6NodeAssignment), Ipv6NodeAssignment);
+        Run(nameof(Ipv6SizeLimit), Ipv6SizeLimit);
         Run(nameof(Ipv4Switching), Ipv4Switching);
         Run(nameof(BadPacketsAreDropped), BadPacketsAreDropped);
         Run(nameof(IdleLoopDoesCleanupWithoutTraffic), IdleLoopDoesCleanupWithoutTraffic);
@@ -220,6 +221,46 @@ internal static class Tests
     // ------------------------------------------------------------------
     // Integration tests
     // ------------------------------------------------------------------
+
+    /// <summary>
+    /// IPv6 clients send and receive IPX packets of at most 1232 bytes (see
+    /// Ipx.MaxPayloadSizeIpv6), IPv4 clients up to 1452 bytes. Runs without
+    /// sockets, so it works on machines without IPv6, too.
+    /// </summary>
+    private static void Ipv6SizeLimit()
+    {
+        using var env = new TestServer(openSockets: false);
+        var v4 = new IPEndPoint(IPAddress.Parse("192.168.0.2"), 58619);
+        var v6 = new IPEndPoint(IPAddress.Parse("2001:db8::1"), 40000);
+        env.Server.HandlePacket(v4, RegistrationPacket(), 1000);
+        env.Server.HandlePacket(v6, RegistrationPacket(), 1000);
+        const string v4Node = "c0a80002e4fb";
+        string v6Node = env.LogLines.Single(line => line.Contains("[2001:db8::1] registered client "))[^12..];
+
+        byte[] Packet(string dst, string src, int size) =>
+            MakePacket(dst, 0x4000, src, 0x4000, new byte[size - Ipx.HeaderLength]);
+        int Count(string part) => env.LogLines.Count(line => line.Contains(part));
+
+        // IPv4 -> IPv6: up to 1232 bytes pass, bigger packets are not sent.
+        env.Server.HandlePacket(v4, Packet(v6Node, v4Node, Ipx.MaxPayloadSizeIpv6), 1001);
+        Check(!env.Logged("packet not sent"), "1232 bytes are sent to an IPv6 client");
+        env.Server.HandlePacket(v4, Packet(v6Node, v4Node, Ipx.MaxPayloadSizeIpv6 + 1), 1002);
+        env.Server.HandlePacket(v4, Packet(v6Node, v4Node, Ipx.MaxPayloadSizeIpv6 + 1), 1003);
+        Equal(1, Count("1233 byte packet not sent: IPv6 clients get at most 1232 bytes"),
+              "a packet too big for IPv6 is not sent, and logged only once");
+
+        // Packets from an IPv6 client: at most 1232 bytes are accepted.
+        env.Server.HandlePacket(v6, Packet(v4Node, v6Node, Ipx.MaxPayloadSizeIpv6 + 1), 1004);
+        Check(env.Logged("[2001:db8::1] packet too long (1233 > 1232 bytes)"),
+              "an IPv6 client may not send more than 1232 bytes");
+
+        // IPv4 clients keep their limit of 1452 bytes.
+        env.Server.HandlePacket(v4, Packet(v4Node, v4Node, Ipx.MaxPayloadSize), 1005);
+        Check(!env.Logged("[192.168.0.2] packet too long"), "an IPv4 client may send 1452 bytes");
+        env.Server.HandlePacket(v4, Packet(v6Node, v4Node, Ipx.MaxPayloadSize + 1), 1006);
+        Check(env.Logged("[192.168.0.2] packet too long (1453 > 1452 bytes)"),
+              "an IPv4 client may not send more than 1452 bytes");
+    }
 
     private static void Ipv4Switching()
     {

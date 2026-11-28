@@ -38,8 +38,34 @@ internal static class Ipx
     /// <summary>And there will be no hops for routing necessary.</summary>
     public const byte MaxHopCount = 0;
 
-    /// <summary>IPX packet cannot be bigger than 1500(MTU) - 40(IP) - 8(UDP).</summary>
+    /// <summary>
+    /// The biggest IPX packet accepted from and sent to IPv4 clients:
+    /// 1500 (Ethernet MTU) - 40 - 8 (UDP). (The 40 stems from the Perl
+    /// version, which calculated with the size of an IPv6 header. IPv4 itself
+    /// would allow 1472, but there is no need for more: DOSBox never sends
+    /// more than 1423 bytes, IPXWrapper via IPv4 no more than 1454.)
+    /// </summary>
     public const int MaxPayloadSize = 1452;
+
+    /// <summary>
+    /// The biggest IPX packet accepted from and sent to IPv6 clients: 1280
+    /// (the minimum MTU every IPv6 link has to support, RFC 8200) - 40 (IPv6
+    /// header) - 8 (UDP header).
+    ///
+    /// Why not the 1452 bytes which would fit an ordinary 1500 byte Ethernet
+    /// link? IPv6 routers never fragment. A packet too big for the next link
+    /// on its way is dropped, and the sender is told about it ("packet too
+    /// big"). Only then does the sender split packets itself, into IPv6
+    /// fragments. Both steps depend on the infrastructure being kind: many
+    /// firewalls drop "packet too big" messages or IPv6 fragments, and paths
+    /// with less than 1500 bytes (PPPoE, tunnels, VPNs) are common. A packet
+    /// of at most 1232 bytes passes every IPv6 path whole, so fragmentation
+    /// simply never happens. Bigger packets are rejected instead of being
+    /// sent in the hope that the path takes them. IPXWrapper uses the same
+    /// limit for IPv6. IPv4 is not affected: there routers fragment on
+    /// their own.
+    /// </summary>
+    public const int MaxPayloadSizeIpv6 = 1232;
 
     /// <summary>
     /// Registration uses fake source and destination nodes. If we receive
@@ -177,4 +203,11 @@ internal sealed class Client
 
     /// <summary>Number of bytes this client has received so far.</summary>
     public long Received { get; set; }
+
+    /// <summary>
+    /// Number of packets which should have gone to this (IPv6) client but
+    /// were bigger than <see cref="Ipx.MaxPayloadSizeIpv6"/> and therefore
+    /// were not sent. Always 0 for IPv4 clients.
+    /// </summary>
+    public long DroppedTooBigForIpv6 { get; set; }
 }

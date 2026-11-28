@@ -6,7 +6,19 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Size limit for IPv6 clients: they may send and receive IPX packets of at most
+  1232 bytes (IPv6 minimum MTU of 1280 bytes minus the headers), so that IPv6
+  fragmentation never occurs. Bigger packets from IPv6 clients are dropped;
+  bigger packets from IPv4 clients are not forwarded to IPv6 clients, which is
+  logged once per client and counted in the data rates. IPv4 keeps its limit of
+  1452 bytes.
+
 ### Changed
+
+- The message for oversized packets includes the size and the limit, e.g.
+  "packet too long (1453 > 1452 bytes)".
 
 - The cleanup of idle clients and expired penalties runs in every round of the
   main loop (at least once per second) instead of once per ten minutes. A

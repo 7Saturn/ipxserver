@@ -251,8 +251,19 @@ ipxserver -n -v -p 2130 -P 2131 -L ipxserver.log
 
 In DOSBox (with `ipx=true` in the `[ipx]` section of its configuration) connect
 with `IPXNET CONNECT <address of the server> 2130`. Without the port number
-DOSBox uses 213. Note that DOSBox itself decides which IP version it uses; the
-IPv6 socket of the server is of use for clients which can do IPv6.
+DOSBox uses 213. DOSBox itself only connects via IPv4; the IPv6 socket of the
+server is of use for clients which can do IPv6.
+
+**Packet size.** IPv4 clients may send and receive IPX packets of up to 1452
+bytes. For IPv6 clients the limit is 1232 bytes, so that no packet ever needs
+IPv6 fragmentation: 1232 bytes plus the IPv6 and UDP headers fit the minimum
+MTU of 1280 bytes which every IPv6 path has to support. IPv6 routers do not
+fragment; bigger packets would depend on "packet too big" messages and IPv6
+fragments getting through, which many firewalls block. So a packet from an IPv6
+client bigger than 1232 bytes is dropped as "packet too long", and a packet from
+an IPv4 client bigger than 1232 bytes is not forwarded to IPv6 clients. The
+latter is logged once per client and counted in the data rates (SIGUSR1, idle
+removal). Most IPX games send far smaller packets.
 
 **Logging.** Connects, disconnects and important events are always appended to
 the log file. In addition, messages are sent to syslog, filtered by `-v`/`-q`.
@@ -430,8 +441,9 @@ Small corrections:
   otherwise.
 * The start messages are written to the log file with `-n` as well, and two
   lines were added (listening ports, dropped privileges).
-* Packets longer than 1452 bytes are logged as "packet too long" (Perl cut
-  them off and then complained about the length field).
+* Packets longer than the limit (1452 bytes, via IPv6 1232 bytes) are logged
+  as "packet too long" together with their size (Perl cut them off and then
+  complained about the length field).
 * An idle timeout of 0 or less is rejected.
 * Flags may be bundled (`-vvv`).
 
