@@ -19,6 +19,7 @@ its Perl counterpart in a comment. Two things were changed on purpose:
   same IPX network, so an IPv4 client and an IPv6 client can play together.
 
 All other deviations are listed in [Differences to the Perl version](#differences-to-the-perl-version).
+Changes between versions of the port are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ## Contents
 
@@ -39,6 +40,7 @@ All other deviations are listed in [Differences to the Perl version](#difference
 csharp/
   global.json                   pins the .NET SDK version (10.0.x)
   Directory.Build.props         settings shared by all projects, version number
+  CHANGELOG.md                  changes between versions of the port
   ipxserver.slnx                solution (server + tests)
   build.sh / build.ps1          build the release binaries for all platforms
   contrib/ipxserver.service     systemd unit
@@ -387,9 +389,11 @@ Or simply tell the clients the high port: `IPXNET CONNECT server 2130`.
 Functional changes requested for the port:
 
 * Non-blocking main loop with a timeout of one second, see the top of this
-  document. The cleanup itself still becomes active once per ten minutes
-  (`CleanupInterval`), as before, but now on time and without the need for
-  traffic. Signals are processed in the main loop, at most one second after
+  document. The cleanup (idle clients, expired penalties) runs in every round
+  of the loop: a client is removed as soon as its idle time is over, and a
+  penalty ends exactly ten minutes after it was imposed (`PenaltyDuration`).
+  The Perl version ran the cleanup every ten minutes, and only when a packet
+  arrived. Signals are processed in the main loop, at most one second after
   they arrive.
 * IPv6 support with the new options `-P`/`--port6`, `-4` and `-6`. If the
   system has no IPv6 at all, the server logs a warning and serves IPv4 only.
@@ -420,9 +424,10 @@ Small corrections:
 * Lifting a penalty deleted the wrong hash key in Perl (`$ignore{$_}` instead
   of `$ignore{$reinstated_ip}`), so penalties were never lifted. Fixed.
 * When dropping privileges the group is changed, too (was commented out).
-* The periodic message "Cleanup time … exceeded" is logged at level INFO
-  instead of NOTICE, as the comment in the Perl source intended. It would
-  appear in the syslog every ten minutes otherwise.
+* Instead of the periodic message "Cleanup time … exceeded" of the Perl
+  version, the server logs one summary line at level INFO ("Cleanup done: …")
+  whenever the cleanup removed a client or lifted a penalty, and nothing
+  otherwise.
 * The start messages are written to the log file with `-n` as well, and two
   lines were added (listening ports, dropped privileges).
 * Packets longer than 1452 bytes are logged as "packet too long" (Perl cut

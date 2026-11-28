@@ -64,16 +64,14 @@ internal static class Tests
 
     private static void Check(bool condition, string what)
     {
-        if (!condition)
-        {
+        if (!condition) {
             throw new Exception($"Check failed: {what}");
         }
     }
 
     private static void Equal<T>(T expected, T actual, string what)
     {
-        if (!EqualityComparer<T>.Default.Equals(expected, actual))
-        {
+        if (!EqualityComparer<T>.Default.Equals(expected, actual)) {
             throw new Exception($"{what}: expected <{expected}>, got <{actual}>");
         }
     }
@@ -318,6 +316,10 @@ internal static class Tests
         Check(a.ReceiveNothing(), "packet from the stranger is dropped");
         Equal(1, env.Server.ClientCount, "one client registered");
 
+        // Rounds which find nothing to clean up must not log anything.
+        Thread.Sleep(1500);
+        Check(!env.Logged("Cleanup done"), "an idle cleanup round logs nothing");
+
         // Not yet idle for long enough: the client stays.
         env.TimeOffset = 1700;
         Thread.Sleep(1500);
@@ -337,6 +339,7 @@ internal static class Tests
         Check(env.Logged("idle timeout reached, removing it"), "removal is logged");
         Check(env.Logged("[127.0.0.1] Ignoring time exceeded, penalty is now lifted."),
               "penalty is lifted without any traffic");
+        Check(env.Logged("Cleanup done: 1 client(s) removed"), "removal is summarised");
     }
 
     private static void SignalsAreHandledWithoutTraffic()
@@ -372,8 +375,7 @@ internal static class Tests
 
     private static void Ipv6AndMixedSwitching()
     {
-        if (!Socket.OSSupportsIPv6)
-        {
+        if (!Socket.OSSupportsIPv6) {
             throw new SkipException("this machine does not support IPv6");
         }
         using var env = new TestServer();
@@ -473,8 +475,7 @@ internal static class Tests
                 Idle = idle,
                 Ipv4Only = ipv4Only,
             };
-            if (Socket.OSSupportsIPv6 && !ipv4Only)
-            {
+            if (Socket.OSSupportsIPv6 && !ipv4Only) {
                 opts.Port6Option = FreePort(AddressFamily.InterNetworkV6);
             }
             _log = new Log(_logFile, 0, verbose: 2, quiet: 0, logToStderr: false, useSyslog: false)
@@ -489,8 +490,7 @@ internal static class Tests
             };
             Server = new Server(opts, _log);
             Server.Clock = () => DateTimeOffset.UtcNow.ToUnixTimeSeconds() + TimeOffset;
-            if (!openSockets)
-            {
+            if (!openSockets) {
                 return;
             }
             try
@@ -558,8 +558,7 @@ internal static class Tests
         /// <summary>Waits up to 3 seconds for a packet from the server.</summary>
         public byte[] Receive()
         {
-            if (!_socket.Poll(TimeSpan.FromSeconds(3), SelectMode.SelectRead))
-            {
+            if (!_socket.Poll(TimeSpan.FromSeconds(3), SelectMode.SelectRead)) {
                 throw new Exception("Expected a packet from the server, but none arrived.");
             }
             byte[] buffer = new byte[2000];

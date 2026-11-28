@@ -83,8 +83,7 @@ internal sealed class Log : IDisposable
         MaxLevel = GetSyslogVerbosityLevel(verbose, quiet);
 
         OpenLogFile();
-        if (useSyslog)
-        {
+        if (useSyslog) {
             OpenSyslog();
         }
         // No syslog available? Then STDERR is the only place left.
@@ -113,8 +112,7 @@ internal sealed class Log : IDisposable
         try
         {
             string? directory = Path.GetDirectoryName(Path.GetFullPath(_logFileName));
-            if (!string.IsNullOrEmpty(directory))
-            {
+            if (!string.IsNullOrEmpty(directory)) {
                 // Relevant for the Windows default below %ProgramData%. Under
                 // Unix /var/log always exists.
                 Directory.CreateDirectory(directory);
@@ -142,8 +140,7 @@ internal sealed class Log : IDisposable
     /// </summary>
     private void OpenSyslog()
     {
-        if (OperatingSystem.IsWindows() || !File.Exists(SyslogSocketPath))
-        {
+        if (OperatingSystem.IsWindows() || !File.Exists(SyslogSocketPath)) {
             return;
         }
         try
@@ -166,22 +163,19 @@ internal sealed class Log : IDisposable
     /// </summary>
     public void Syslog(LogLevel level, string message)
     {
-        if (level > MaxLevel)
-        {
+        if (level > MaxLevel) {
             return;
         }
         SyslogObserver?.Invoke(level, message);
 
         string tag = $"{Ident}[{Environment.ProcessId}]";
-        if (_syslogSocket != null)
-        {
+        if (_syslogSocket != null) {
             // Classic BSD syslog format (RFC 3164), the same which the C
             // function syslog(3) produces: "<priority>timestamp tag: message"
             int priority = _syslogFacility | (int)level;
             string timestamp = DateTime.Now.ToString("MMM dd HH:mm:ss", CultureInfo.InvariantCulture);
             // RFC 3164 wants the day of month padded with a space, not a zero.
-            if (timestamp[4] == '0')
-            {
+            if (timestamp[4] == '0') {
                 timestamp = timestamp[..4] + ' ' + timestamp[5..];
             }
             try
@@ -194,8 +188,7 @@ internal sealed class Log : IDisposable
                 // syslog line is preferable to stopping the service.
             }
         }
-        if (_logToStderr)
-        {
+        if (_logToStderr) {
             Console.Error.WriteLine($"{tag}: {message}");
         }
     }
@@ -206,8 +199,7 @@ internal sealed class Log : IDisposable
     /// </summary>
     public void FileLog(string message)
     {
-        if (_logFileHandle == null)
-        {
+        if (_logFileHandle == null) {
             return;
         }
         long timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();

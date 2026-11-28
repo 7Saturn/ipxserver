@@ -132,18 +132,15 @@ internal sealed class Options
             string? inlineValue = null;
 
             // Split "--name=value" into name and value.
-            if (arg.StartsWith("--", StringComparison.Ordinal))
-            {
+            if (arg.StartsWith("--", StringComparison.Ordinal)) {
                 int equalsPosition = arg.IndexOf('=');
-                if (equalsPosition > 0)
-                {
+                if (equalsPosition > 0) {
                     inlineValue = arg[(equalsPosition + 1)..];
                     arg = arg[..equalsPosition];
                 }
             }
             // Bundled flags like "-vvv" or "-nv": handle each letter on its own.
-            else if (arg.Length > 2 && arg[0] == '-' && arg[1..].All(c => "vqn46".Contains(c)))
-            {
+            else if (arg.Length > 2 && arg[0] == '-' && arg[1..].All(c => "vqn46".Contains(c))) {
                 foreach (char flag in arg[1..])
                 {
                     ApplyFlag(opts, "-" + flag);
@@ -155,12 +152,10 @@ internal sealed class Options
             // behind '=' or the next command line argument.
             string NextValue()
             {
-                if (inlineValue != null)
-                {
+                if (inlineValue != null) {
                     return inlineValue;
                 }
-                if (i + 1 >= args.Length)
-                {
+                if (i + 1 >= args.Length) {
                     throw Fault($"Option {arg} requires an argument");
                 }
                 return args[++i];
@@ -198,8 +193,7 @@ internal sealed class Options
 
                 case "-v" or "-q" or "-n" or "--no-fork" or "-4" or "--ipv4-only"
                     or "-6" or "--ipv6-only":
-                    if (inlineValue != null)
-                    {
+                    if (inlineValue != null) {
                         throw Fault($"Option {arg} does not take an argument");
                     }
                     ApplyFlag(opts, arg);
@@ -232,8 +226,7 @@ internal sealed class Options
     {
         if (!long.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture,
                            out long number)
-            || number is < int.MinValue or > int.MaxValue)
-        {
+            || number is < int.MinValue or > int.MaxValue) {
             throw Fault($"Value \"{value}\" invalid for option {option} (number expected)");
         }
         return number;
@@ -245,30 +238,25 @@ internal sealed class Options
     /// </summary>
     private void PerformParameterSanityCheck()
     {
-        if (LogFacility is < 0 or >= 8)
-        {
+        if (LogFacility is < 0 or >= 8) {
             throw new ProperExitException(
                 ExitCode.CliParameterFault, "Invalid SYSLOG facility value (0 <= n < 8)");
         }
-        if (Port is <= 0 or >= 65536)
-        {
+        if (Port is <= 0 or >= 65536) {
             throw new ProperExitException(
                 ExitCode.CliParameterFault, "Invalid port number to listen on (0 < n < 65536)");
         }
-        if (Port6 is <= 0 or >= 65536)
-        {
+        if (Port6 is <= 0 or >= 65536) {
             throw new ProperExitException(
                 ExitCode.CliParameterFault,
                 "Invalid IPv6 port number to listen on (0 < n < 65536)");
         }
-        if (Ipv4Only && Ipv6Only)
-        {
+        if (Ipv4Only && Ipv6Only) {
             throw new ProperExitException(
                 ExitCode.CliParameterFault,
                 "Options -4 and -6 exclude each other. Omit both to serve IPv4 and IPv6.");
         }
-        if (Idle <= 0)
-        {
+        if (Idle <= 0) {
             // The Perl version accepted nonsense here, which removed every
             // client at the first cleanup.
             throw new ProperExitException(

@@ -28,9 +28,12 @@ namespace IpxServer;
 internal sealed class Server : IDisposable
 {
     /// <summary>
-    /// Once every 10 minutes it's time to drop zombies and reinstate ignored hosts.
+    /// How long a host stays in the penalty box, in seconds (10 minutes).
+    /// (Called the cleanup interval in the Perl version, where this was also
+    /// how often the housekeeping ran. Here it runs in every round of the main
+    /// loop and this is only the length of the penalty.)
     /// </summary>
-    internal const long CleanupInterval = 600;
+    internal const long PenaltyDuration = 600;
 
     /// <summary>
     /// How long the main loop waits for a packet before it does a round
@@ -78,7 +81,7 @@ internal sealed class Server : IDisposable
     /// attackers. An IP switch is a lot more effort than just starting a new
     /// process.
     /// Values are the epoch time stamps when that particular IP was sent into
-    /// the penalty box. Each IP remains there for at least the CleanupInterval.
+    /// the penalty box. Each IP remains there for the PenaltyDuration.
     ///
     /// Note that (as in the Perl version) the penalty only suppresses repeated
     /// log messages, so that a troublemaker cannot flood the logs. Packets of
@@ -86,9 +89,6 @@ internal sealed class Server : IDisposable
     /// list; a host can still register properly while being listed here.
     /// </summary>
     private readonly Dictionary<string, long> _ignore = new();
-
-    /// <summary>When do_cleanup() did its work the last time (a "state" variable in Perl).</summary>
-    private long _cleanupDoneTime;
 
     // Set by the signal handlers (other threads), read by the main loop.
     private volatile bool _running = true;
@@ -118,7 +118,6 @@ internal sealed class Server : IDisposable
     {
         _opts = opts;
         _log = log;
-        _cleanupDoneTime = Now();
 
         int nodePort = opts.Ipv6Only ? opts.Port6 : opts.Port;
         IpxSrvNode = MakeNode(IPAddress.Any.GetAddressBytes(), nodePort);
@@ -144,23 +143,18 @@ internal sealed class Server : IDisposable
     /// </summary>
     public void OpenSockets()
     {
-        if (!_opts.Ipv6Only)
-        {
+        if (!_opts.Ipv6Only) {
             _sock4 = OpenSocket(AddressFamily.InterNetwork, _opts.Port);
         }
-        if (!_opts.Ipv4Only)
-        {
-            if (Socket.OSSupportsIPv6)
-            {
+        if (!_opts.Ipv4Only) {
+            if (Socket.OSSupportsIPv6) {
                 _sock6 = OpenSocket(AddressFamily.InterNetworkV6, _opts.Port6);
             }
-            else if (_opts.Ipv6Only)
-            {
+            else if (_opts.Ipv6Only) {
                 Fatal(ExitCode.SocketFault,
                       "Could not open UDP socket: This system does not support IPv6.");
             }
-            else
-            {
+            else {
                 // IPv6 was not explicitly demanded, so IPv4 alone has to do.
                 _log.Both(LogLevel.Warning,
                           "This system does not support IPv6. Serving IPv4 only.");
@@ -179,16 +173,14 @@ internal sealed class Server : IDisposable
         try
         {
             sock = new Socket(family, SocketType.Dgram, ProtocolType.Udp);
-            if (isV6)
-            {
+            if (isV6) {
                 // The IPv6 socket shall handle IPv6 only. Otherwise it would
                 // (depending on the operating system's defaults) also claim the
                 // IPv4 port of the same number, and the two sockets would get
                 // in each other's way.
                 sock.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.IPv6Only, true);
             }
-            if (OperatingSystem.IsWindows())
-            {
+            if (OperatingSystem.IsWindows()) {
                 // Windows peculiarity: If we send to a client which is gone and
                 // its host answers with ICMP "port unreachable", the *next
                 // receive* on this socket fails with "connection reset". This
@@ -236,8 +228,7 @@ internal sealed class Server : IDisposable
         var sockets = new List<Socket>(2);
         if (_sock4 != null) sockets.Add(_sock4);
         if (_sock6 != null) sockets.Add(_sock6);
-        if (sockets.Count == 0)
-        {
+        if (sockets.Count == 0) {
             throw new InvalidOperationException("OpenSockets() must be called before Run().");
         }
 
@@ -263,8 +254,7 @@ internal sealed class Server : IDisposable
             // Signals are not handled in the signal handler itself but here,
             // i.e. within one second after they arrived.
             HandlePendingSignals();
-            if (!_running)
-            {
+            if (!_running) {
                 break;
             }
 
@@ -327,8 +317,7 @@ internal sealed class Server : IDisposable
         string srcaddr = src.Address.ToString();
 
         IpxDatagram? dgrm = IpxDecode(srcaddr, packet);
-        if (dgrm == null)
-        {
+        if (dgrm == null) {
             return;
         }
 
@@ -337,24 +326,19 @@ internal sealed class Server : IDisposable
                              || dgrm.Dst.Node == Ipx.BroadcastNode;
         string srcIdentifier = GetHostIdentifier(src);
         // registration packet
-        if (!needToRespond && dgrm.IsReg)
-        {
-            if (IsReRegistration(srcIdentifier))
-            {
+        if (!needToRespond && dgrm.IsReg) {
+            if (IsReRegistration(srcIdentifier)) {
                 return;
             }
             Register(ts, src);
             // After registration we have to respond, too.
             needToRespond = true;
         }
-        else
-        {
-            if (IsUnregistered(srcIdentifier, srcaddr, ts))
-            {
+        else {
+            if (IsUnregistered(srcIdentifier, srcaddr, ts)) {
                 return;
             }
-            if (RevPathFilteringFailed(dgrm, srcIdentifier, srcaddr, ts))
-            {
+            if (RevPathFilteringFailed(dgrm, srcIdentifier, srcaddr, ts)) {
                 return;
             }
 
@@ -375,8 +359,7 @@ internal sealed class Server : IDisposable
             }
         }
 
-        if (needToRespond)
-        {
+        if (needToRespond) {
             Respond(dgrm, srcIdentifier);
         }
     }
@@ -387,40 +370,36 @@ internal sealed class Server : IDisposable
 
     /// <summary>
     /// Equivalent of do_cleanup() of the Perl version. It is called in every
-    /// round of the main loop, but only becomes active once per
-    /// <see cref="CleanupInterval"/>: then it removes the clients which were
-    /// idle for too long and lifts the penalties which have expired.
+    /// round of the main loop (at least once per second) and removes the
+    /// clients which were idle for too long and lifts the penalties which have
+    /// expired. Both therefore happen on time, not up to ten minutes late. A
+    /// round which finds nothing to do does not log anything.
     /// </summary>
     internal void DoCleanup(long ts)
     {
-        long maxTsWithoutCleanup = _cleanupDoneTime + CleanupInterval;
         // to simplify the code (and to reduce possible spoofed
         // disconnects), instead of listening for ICMP unreachables
         // we simply timeout the connections which we would have to
         // do anyway to mop up regularly disconnected users, as the
         // clients do not inform the server when they go away.
         long cleanupTimeout = ts - _opts.Idle;
-        // The Perl version logged this as LOG_NOTICE "for debugging". As it
-        // now really happens every ten minutes, it is a LOG_INFO here.
-        _log.Syslog(LogLevel.Info,
-                    $"Cleanup time {maxTsWithoutCleanup} exceeded. Cleaning up...");
-
+        int removedClients = 0;
         // ToList(): we must not remove entries while iterating the dictionary.
         foreach (string clientIdentifier in _clients.Keys.ToList())
         {
-            if (_clients[clientIdentifier].Ts > cleanupTimeout)
-            {
+            if (_clients[clientIdentifier].Ts > cleanupTimeout) {
                 continue;
             }
             string dataRate = GetDataRates(clientIdentifier);
             _log.Both(LogLevel.Notice,
                       $"[{clientIdentifier}] idle timeout reached, removing it ({dataRate}).");
             _clients.Remove(clientIdentifier);
+            removedClients++;
         }
 
-        // every interval we check what we can mop up
+        // every round we check what we can mop up
         List<string> reinstatedIps = _ignore
-            .Where(entry => entry.Value + CleanupInterval < ts)
+            .Where(entry => entry.Value + PenaltyDuration < ts)
             .Select(entry => entry.Key)
             .ToList();
         foreach (string reinstatedIp in reinstatedIps)
@@ -431,7 +410,13 @@ internal sealed class Server : IDisposable
             // of $ignore{$reinstated_ip}, so penalties were never lifted.)
             _ignore.Remove(reinstatedIp);
         }
-        _cleanupDoneTime = ts;
+
+        if (removedClients > 0 || reinstatedIps.Count > 0) {
+            // The individual events were logged above; this is the summary.
+            _log.Syslog(LogLevel.Info,
+                        $"Cleanup done: {removedClients} client(s) removed,"
+                        + $" {reinstatedIps.Count} penalty/penalties lifted.");
+        }
     }
 
     // ------------------------------------------------------------------
@@ -445,8 +430,7 @@ internal sealed class Server : IDisposable
         // Otherwise this gives an attacker the perfect means to effectively kick
         // other clients. The other (unlikely) cause is when the client OS (or NAT)
         // re-uses the same source port. So essentially we do nothing, but log it.
-        if (_clients.ContainsKey(srcIdentifier))
-        {
+        if (_clients.ContainsKey(srcIdentifier)) {
             _log.Both(LogLevel.Warning,
                       $"[{srcIdentifier}] re-registration, possibly spoofed DoS attempt");
             return true;
@@ -457,13 +441,11 @@ internal sealed class Server : IDisposable
     /// <summary>Equivalent of is_unregistered() of the Perl version.</summary>
     private bool IsUnregistered(string srcIdentifier, string srcaddr, long ts)
     {
-        if (!_clients.ContainsKey(srcIdentifier))
-        {
-            if (!_ignore.ContainsKey(srcaddr))
-            {
+        if (!_clients.ContainsKey(srcIdentifier)) {
+            if (!_ignore.ContainsKey(srcaddr)) {
                 _log.Both(LogLevel.Warning,
                           $"[{srcIdentifier}] packet(s) from unregistered source."
-                          + $" Ignoring {srcaddr} for at least {CleanupInterval} seconds.");
+                          + $" Ignoring {srcaddr} for {PenaltyDuration} seconds.");
             }
             _ignore[srcaddr] = ts;
             return true;
@@ -479,13 +461,11 @@ internal sealed class Server : IDisposable
     private bool RevPathFilteringFailed(IpxDatagram dgrm, string srcIdentifier,
                                         string srcaddr, long ts)
     {
-        if (dgrm.Src.Node != _clients[srcIdentifier].Node)
-        {
-            if (!_ignore.ContainsKey(srcaddr))
-            {
+        if (dgrm.Src.Node != _clients[srcIdentifier].Node) {
+            if (!_ignore.ContainsKey(srcaddr)) {
                 _log.Both(LogLevel.Err,
                           $"[{srcIdentifier}] Reverse path filtering failure(s)."
-                          + $" Ignoring {srcaddr} for at least {CleanupInterval} seconds.");
+                          + $" Ignoring {srcaddr} for {PenaltyDuration} seconds.");
             }
             _ignore[srcaddr] = ts;
             return true;
@@ -500,13 +480,11 @@ internal sealed class Server : IDisposable
     /// <returns>The datagram, or null if the packet has to be dropped.</returns>
     internal IpxDatagram? IpxDecode(string srcaddr, ReadOnlySpan<byte> packet)
     {
-        if (packet.Length < Ipx.HeaderLength)
-        {
+        if (packet.Length < Ipx.HeaderLength) {
             _log.Syslog(LogLevel.Warning, $"[{srcaddr}] packet too short");
             return null;
         }
-        if (packet.Length > Ipx.MaxPayloadSize)
-        {
+        if (packet.Length > Ipx.MaxPayloadSize) {
             // The Perl version cut such packets off at the maximum size, after
             // which they failed the length check below. Same result here.
             _log.Syslog(LogLevel.Warning, $"[{srcaddr}] packet too long");
@@ -515,36 +493,30 @@ internal sealed class Server : IDisposable
 
         IpxDatagram dgrm = IpxDatagram.Unpack(packet);
 
-        if (dgrm.Cksum != Ipx.ChecksumConst)
-        {
+        if (dgrm.Cksum != Ipx.ChecksumConst) {
             _log.Syslog(LogLevel.Warning, $"[{srcaddr}] cksum != 0xffff");
             return null;
         }
-        if (dgrm.Len != Ipx.HeaderLength + dgrm.PayloadLength)
-        {
+        if (dgrm.Len != Ipx.HeaderLength + dgrm.PayloadLength) {
             _log.Syslog(LogLevel.Warning, $"[{srcaddr}] length != header + payload");
             return null;
         }
         // We will not route IPX. So other networks are taboo.
-        if (dgrm.Src.Net != Ipx.LocalNetwork)
-        {
+        if (dgrm.Src.Net != Ipx.LocalNetwork) {
             _log.Syslog(LogLevel.Warning, $"[{srcaddr}] src not net zero traffic");
             return null;
         }
-        if (dgrm.Dst.Net != Ipx.LocalNetwork)
-        {
+        if (dgrm.Dst.Net != Ipx.LocalNetwork) {
             _log.Syslog(LogLevel.Warning, $"[{srcaddr}] dst not net zero traffic");
             return null;
         }
         // HACK clause for the registration packets
-        if (dgrm.Src.Node == dgrm.Dst.Node && !dgrm.IsReg)
-        {
+        if (dgrm.Src.Node == dgrm.Dst.Node && !dgrm.IsReg) {
             // Otherwise the guy will spam the logs...
-            if (!_ignore.ContainsKey(srcaddr))
-            {
+            if (!_ignore.ContainsKey(srcaddr)) {
                 _log.Both(LogLevel.Err,
                           $"[{srcaddr}] LAND attack packet received. Ignoring"
-                          + $" {srcaddr} for at least {CleanupInterval} seconds.");
+                          + $" {srcaddr} for {PenaltyDuration} seconds.");
             }
             // Troublemakers will be ignored
             _ignore[srcaddr] = Now();
@@ -608,8 +580,7 @@ internal sealed class Server : IDisposable
     private string AssignNode(IPEndPoint src)
     {
         byte[] address = src.Address.GetAddressBytes();
-        if (src.AddressFamily == AddressFamily.InterNetwork)
-        {
+        if (src.AddressFamily == AddressFamily.InterNetwork) {
             return MakeNode(address, src.Port);
         }
 
@@ -627,8 +598,7 @@ internal sealed class Server : IDisposable
             input[^1] = (byte)attempt;
             BinaryPrimitives.WriteUInt64BigEndian(hashBytes, Fnv1a64(input));
             string node = "fd" + Convert.ToHexStringLower(hashBytes[..5]);
-            if (!_clients.Values.Any(client => client.Node == node))
-            {
+            if (!_clients.Values.Any(client => client.Node == node)) {
                 return node;
             }
         }
@@ -693,14 +663,12 @@ internal sealed class Server : IDisposable
     {
         bool isPing = dgrm.Src.Sock == Ipx.ErrorHandlingPacket
                       && dgrm.Dst.Sock == Ipx.ErrorHandlingPacket;
-        if (!isPing)
-        {
+        if (!isPing) {
             return;
         }
         // registration hack
         bool isRegistryCase = dgrm.Src.Node == Ipx.FakeNode;
-        if (!isRegistryCase)
-        {
+        if (!isRegistryCase) {
             _log.Syslog(LogLevel.Info, $"[{srcIdentifier}] echo req from {dgrm.Src.Node}");
         }
 
@@ -719,8 +687,7 @@ internal sealed class Server : IDisposable
         Socket? sock = recipient.EndPoint.AddressFamily == AddressFamily.InterNetworkV6
             ? _sock6
             : _sock4;
-        if (sock == null)
-        {
+        if (sock == null) {
             return; // Only possible in tests, which feed packets without sockets.
         }
 
@@ -740,8 +707,7 @@ internal sealed class Server : IDisposable
         recipient.Received += sentCount;
         recipient.TsC = Now();
 
-        if (sentCount != packet.Length)
-        {
+        if (sentCount != packet.Length) {
             _log.Both(LogLevel.Err, $"[{recipientIdentifier}] unable to send complete payload.");
         }
     }
@@ -777,15 +743,13 @@ internal sealed class Server : IDisposable
     /// </summary>
     private void HandlePendingSignals()
     {
-        if (_disconnectAllRequested)
-        {
+        if (_disconnectAllRequested) {
             _disconnectAllRequested = false;
             _log.Both(LogLevel.Notice, "Caught SIGHUP, disconnecting all clients");
             _clients.Clear();
         }
 
-        if (_clientListRequested)
-        {
+        if (_clientListRequested) {
             _clientListRequested = false;
             _log.Both(LogLevel.Notice, "Caught SIGUSR1, listing all clients currently connected.");
             foreach (string identifier in _clients.Keys.Order(StringComparer.Ordinal))
@@ -793,14 +757,12 @@ internal sealed class Server : IDisposable
                 string dataRate = GetDataRates(identifier);
                 _log.Syslog(LogLevel.Notice, $"{identifier} is considered connected ({dataRate}).");
             }
-            if (_clients.Count == 0)
-            {
+            if (_clients.Count == 0) {
                 _log.Syslog(LogLevel.Notice, "Currently no clients connected.");
             }
         }
 
-        if (_shutdownReason != null && _running)
-        {
+        if (_shutdownReason != null && _running) {
             _log.Both(LogLevel.Notice, $"Caught SIG{_shutdownReason}...shutting down");
             _running = false;
         }
@@ -830,8 +792,7 @@ internal sealed class Server : IDisposable
     {
         Client client = _clients[identifier];
         long duration = client.TsC - client.TsF;
-        if (duration == 0)
-        {
+        if (duration == 0) {
             duration = 1;
         }
         double sentRate = (double)client.Sent / duration;

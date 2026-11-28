@@ -59,16 +59,14 @@ internal static partial class Privileges
     /// </returns>
     public static string? DropRootPrivileges(string userName)
     {
-        if (OperatingSystem.IsWindows() || !IsRoot)
-        {
+        if (OperatingSystem.IsWindows() || !IsRoot) {
             return null;
         }
 
         // Look up the numeric ids of the user in /etc/passwd (or whatever the
         // system uses as user database).
         nint passwd = getpwnam(userName);
-        if (passwd == 0)
-        {
+        if (passwd == 0) {
             return $"user '{userName}' not found";
         }
         // struct passwd starts with two pointers (pw_name, pw_passwd), followed
@@ -79,23 +77,19 @@ internal static partial class Privileges
 
         // The order matters: once the user id is changed, we are no longer
         // allowed to change the groups.
-        if (setgroups(0, null) != 0)
-        {
+        if (setgroups(0, null) != 0) {
             return $"setgroups() failed: {Marshal.GetLastPInvokeErrorMessage()}";
         }
-        if (setgid(gid) != 0)
-        {
+        if (setgid(gid) != 0) {
             return $"setgid({gid}) failed: {Marshal.GetLastPInvokeErrorMessage()}";
         }
-        if (setuid(uid) != 0)
-        {
+        if (setuid(uid) != 0) {
             return $"setuid({uid}) failed: {Marshal.GetLastPInvokeErrorMessage()}";
         }
 
         // Paranoia: make sure there is no way back. setuid() as root also sets
         // the "saved user id", so this must fail now.
-        if (uid != 0 && (setuid(0) == 0 || getuid() == 0 || geteuid() == 0))
-        {
+        if (uid != 0 && (setuid(0) == 0 || getuid() == 0 || geteuid() == 0)) {
             return "privileges could be regained after dropping them";
         }
         return null;

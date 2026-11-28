@@ -78,17 +78,15 @@ internal static class Program
             log.Syslog(LogLevel.Notice, "started");
             log.FileLog("##### Started #####");
             log.FileLog($"Version: {Options.Version}");
-            log.FileLog($"Clean up interval: {Server.CleanupInterval} s,"
+            log.FileLog($"Penalty duration: {Server.PenaltyDuration} s,"
                         + $" max idle duration: {opts.Idle} s");
 
             using var server = new Server(opts, log);
             server.OpenSockets();
-            if (server.BoundPort4 != 0)
-            {
+            if (server.BoundPort4 != 0) {
                 log.Both(LogLevel.Notice, $"Listening on UDP port {server.BoundPort4} (IPv4)");
             }
-            if (server.BoundPort6 != 0)
-            {
+            if (server.BoundPort6 != 0) {
                 log.Both(LogLevel.Notice, $"Listening on UDP port {server.BoundPort6} (IPv6)");
             }
 
@@ -126,13 +124,10 @@ internal static class Program
     /// </summary>
     private static int ProperExit(Log? log, int errorCode, string? message)
     {
-        if (message != null)
-        {
-            if (errorCode != (int)ExitCode.AllOk)
-            {
+        if (message != null) {
+            if (errorCode != (int)ExitCode.AllOk) {
                 bool isCliFault = errorCode == (int)ExitCode.CliParameterFault;
-                if (errorCode != (int)ExitCode.CannotWriteToLog && !isCliFault)
-                {
+                if (errorCode != (int)ExitCode.CannotWriteToLog && !isCliFault) {
                     try
                     {
                         log?.FileLog($"##### Premature ending: {message} #####");
@@ -144,8 +139,7 @@ internal static class Program
                 }
                 Console.Error.WriteLine(message);
             }
-            else
-            {
+            else {
                 Console.Out.WriteLine(message);
             }
         }
@@ -158,17 +152,14 @@ internal static class Program
     /// </summary>
     private static void DropRootPrivileges(Options opts, Log log)
     {
-        if (!Privileges.IsRoot)
-        {
+        if (!Privileges.IsRoot) {
             return;
         }
         string? error = Privileges.DropRootPrivileges(opts.User);
-        if (error == null)
-        {
+        if (error == null) {
             log.Both(LogLevel.Notice, $"Dropped root privileges, now running as user '{opts.User}'");
         }
-        else
-        {
+        else {
             // Like the Perl version we continue, but this deserves attention.
             log.Both(LogLevel.Warning,
                      $"Unable to drop root privileges ({error}). STILL RUNNING AS ROOT!");
@@ -199,8 +190,7 @@ internal static class Program
             // Keep the runtime from terminating the process on its own...
             context.Cancel = true;
             server.RequestShutdown(name);
-            if (OperatingSystem.IsWindows())
-            {
+            if (OperatingSystem.IsWindows()) {
                 // ...which Windows does nevertheless in some cases (console
                 // closed, logoff, shutdown) as soon as this handler returns.
                 // So give the main loop the time to finish properly first.
@@ -211,8 +201,7 @@ internal static class Program
         registrations.Add(PosixSignal.SIGINT, context => OnShutdownSignal(context, "INT"));
         registrations.Add(PosixSignal.SIGTERM, context => OnShutdownSignal(context, "TERM"));
 
-        if (OperatingSystem.IsWindows())
-        {
+        if (OperatingSystem.IsWindows()) {
             // On Windows "SIGHUP" means the console window is being closed
             // and "SIGQUIT" is Ctrl+Break.
             registrations.Add(PosixSignal.SIGHUP, context => OnShutdownSignal(context, "HUP"));
@@ -222,8 +211,7 @@ internal static class Program
                 server.RequestClientList();
             });
         }
-        else
-        {
+        else {
             registrations.Add(PosixSignal.SIGHUP, context =>
             {
                 context.Cancel = true;
