@@ -38,6 +38,7 @@ internal static partial class Tests
         Run(nameof(IdleLoopDoesCleanupWithoutTraffic), IdleLoopDoesCleanupWithoutTraffic);
         Run(nameof(SignalsAreHandledWithoutTraffic), SignalsAreHandledWithoutTraffic);
         Run(nameof(PortInUseIsSocketFault), PortInUseIsSocketFault);
+        Run(nameof(SlowRoundIsReported), SlowRoundIsReported);
         Run(nameof(Ipv6AndMixedSwitching), Ipv6AndMixedSwitching);
         RunFederationTests();
 
@@ -422,6 +423,29 @@ internal static partial class Tests
         Check(env.Logged("Caught SIGTERM...shutting down"), "shutdown is logged");
     }
 
+    /// <summary>
+    /// A main loop round slower than 100 ms is logged with the time of its
+    /// parts. Here writing the registration log line takes 250 ms.
+    /// </summary>
+    private static void SlowRoundIsReported()
+    {
+        using var env = new TestServer();
+        env.LogDelayMs = message => message.Contains("registered client") ? 250 : 0;
+        using var a = new TestClient(env, AddressFamily.InterNetwork);
+        a.Register();
+        Check(WaitFor(() => env.Logged("Slow main loop round:"), 3000), "the slow round is reported");
+        string line = env.LogLines.First(l => l.Contains("Slow main loop round:"));
+        Check(line.Contains("1 packet(s)"), $"the packet is counted ({line})");
+        Check(System.Text.RegularExpressions.Regex.IsMatch(line, @"logging took (2[5-9]\d|[3-9]\d\d|\d{4,}) ms"),
+              $"the logging time is shown ({line})");
+
+        // Fast rounds report nothing.
+        int before = env.LogLines.Count(l => l.Contains("Slow main loop round"));
+        a.Send(MakePacket(Ipx.BroadcastNode, 0x4000, a.Node, 0x4000, [1]));
+        Thread.Sleep(1500);
+        Equal(before, env.LogLines.Count(l => l.Contains("Slow main loop round")), "fast rounds stay silent");
+    }
+
     private static void PortInUseIsSocketFault()
     {
         using var blocker = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
@@ -530,6 +554,12 @@ internal static partial class Tests
         }
         private long _timeOffset;
 
+        /// <summary>
+        /// Lets writing a log line take this many milliseconds (per message),
+        /// to simulate a slow log target.
+        /// </summary>
+        public Func<string, int>? LogDelayMs { get; set; }
+
         /// <summary>The federation, if the server was started with partners.</summary>
         public FederationHub? Federation { get; }
 
@@ -554,6 +584,11 @@ internal static partial class Tests
                     lock (_syslogLines)
                     {
                         _syslogLines.Add(message);
+                    }
+                    // Simulates a slow log target (see SlowRoundIsReported).
+                    int delay = LogDelayMs?.Invoke(message) ?? 0;
+                    if (delay > 0) {
+                        Thread.Sleep(delay);
                     }
                 },
             };

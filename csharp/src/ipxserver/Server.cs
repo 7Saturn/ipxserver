@@ -2,6 +2,7 @@
 // See the copyright notice in Program.cs.
 
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -247,6 +248,19 @@ internal sealed partial class Server : IDisposable
     // ------------------------------------------------------------------
 
     /// <summary>
+    /// A round of the main loop (everything after Select() returned) taking
+    /// longer than this is logged as a warning, see <see cref="ReportSlowRound"/>.
+    /// </summary>
+    internal const int SlowRoundThresholdMs = 100;
+
+    /// <summary>Slow rounds are reported at most this often; the others are counted.</summary>
+    internal const int SlowRoundReportIntervalMs = 10_000;
+
+    private long _lastSlowRoundReportMs = long.MinValue / 2;
+    private int _slowRoundsNotReported;
+    private double _slowestNotReportedMs;
+
+    /// <summary>
     /// The main loop. Returns after <see cref="RequestShutdown"/> was called.
     /// </summary>
     public void Run()
@@ -283,12 +297,17 @@ internal sealed partial class Server : IDisposable
                 _readable.Clear();
             }
 
+            // The time of each part of the round is measured, see ReportSlowRound().
+            long roundStart = Stopwatch.GetTimestamp();
+            long logTicksAtStart = Log.SpentTicksOfThisThread;
+
             // Signals are not handled in the signal handler itself but here,
             // i.e. within one second after they arrived.
             HandlePendingSignals();
             if (!_running) {
                 break;
             }
+            long signalsDone = Stopwatch.GetTimestamp();
 
             long ts = Now();
             // This is done in every round, with or without a packet. So,
@@ -296,13 +315,16 @@ internal sealed partial class Server : IDisposable
             // expired penalties are dealt with on time even if there is no
             // traffic at all.
             DoCleanup(ts);
+            long cleanupDone = Stopwatch.GetTimestamp();
 
             // News from the partner threads, probes which are due.
             ProcessFederation();
+            long federationDone = Stopwatch.GetTimestamp();
 
             // Without a packet (timeout) this loop is simply skipped. If both
             // sockets have data, each one gets its turn. If there are more
             // packets waiting, Select() returns immediately in the next round.
+            int packets = 0;
             foreach (Socket sock in _readable)
             {
                 if (sock == wakeSocket) {
@@ -310,8 +332,71 @@ internal sealed partial class Server : IDisposable
                     continue;
                 }
                 ReceiveAndHandle(sock, ts);
+                packets++;
             }
+            long roundDone = Stopwatch.GetTimestamp();
+
+            ReportSlowRound(roundStart, signalsDone, cleanupDone, federationDone, roundDone, packets,
+                            Log.SpentTicksOfThisThread - logTicksAtStart);
         }
+    }
+
+    /// <summary>
+    /// Diagnostics: logs a warning if a round of the main loop took longer
+    /// than <see cref="SlowRoundThresholdMs"/>, with the time of each part.
+    /// While a round runs, no packet is forwarded, so a slow round is lag
+    /// for all players, those of the partners included. Normally a round
+    /// takes well below a millisecond. If players notice lag and no such
+    /// warning shows up in the logs of the servers involved, the servers
+    /// were not the cause.
+    ///
+    /// The logging time is listed separately (it is part of the other
+    /// numbers as well), as writing to the log is the only thing in a round
+    /// which may have to wait for something outside the program (disk,
+    /// syslog, terminal). At most one warning per
+    /// <see cref="SlowRoundReportIntervalMs"/>; further slow rounds are
+    /// counted and summarised in the next warning.
+    /// </summary>
+    private void ReportSlowRound(long start, long signalsDone, long cleanupDone, long federationDone,
+                                 long done, int packets, long logTicks)
+    {
+        double total = Stopwatch.GetElapsedTime(start, done).TotalMilliseconds;
+        long now = MonotonicMs();
+        bool slow = total >= SlowRoundThresholdMs;
+        bool reportDue = now - _lastSlowRoundReportMs >= SlowRoundReportIntervalMs;
+        if (!slow) {
+            // Slow rounds which were only counted are reported once the
+            // interval is over, even if no further slow round follows.
+            if (_slowRoundsNotReported > 0 && reportDue) {
+                _log.Both(LogLevel.Warning,
+                          $"{_slowRoundsNotReported} more slow main loop round(s),"
+                          + $" the slowest {_slowestNotReportedMs:0} ms.");
+                _slowRoundsNotReported = 0;
+                _slowestNotReportedMs = 0;
+                _lastSlowRoundReportMs = now;
+            }
+            return;
+        }
+        if (!reportDue) {
+            _slowRoundsNotReported++;
+            _slowestNotReportedMs = Math.Max(_slowestNotReportedMs, total);
+            return;
+        }
+
+        static string Ms(long from, long to) =>
+            Stopwatch.GetElapsedTime(from, to).TotalMilliseconds.ToString("0", CultureInfo.InvariantCulture);
+        string earlier = _slowRoundsNotReported == 0
+            ? ""
+            : $" Before: {_slowRoundsNotReported} more slow round(s), the slowest {_slowestNotReportedMs:0} ms.";
+        _log.Both(LogLevel.Warning,
+                  $"Slow main loop round: {total:0} ms (signals {Ms(start, signalsDone)} ms,"
+                  + $" cleanup {Ms(signalsDone, cleanupDone)} ms, federation {Ms(cleanupDone, federationDone)} ms,"
+                  + $" {packets} packet(s) {Ms(federationDone, done)} ms; logging took"
+                  + $" {Stopwatch.GetElapsedTime(0, logTicks).TotalMilliseconds:0} ms of it)."
+                  + " No packets were forwarded meanwhile." + earlier);
+        _slowRoundsNotReported = 0;
+        _slowestNotReportedMs = 0;
+        _lastSlowRoundReportMs = now;
     }
 
     /// <summary>

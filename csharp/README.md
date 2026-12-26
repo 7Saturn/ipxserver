@@ -296,6 +296,19 @@ the log file. In addition, messages are sent to syslog, filtered by `-v`/`-q`.
 On systems without syslog (Windows, containers) and with `-n` these messages
 go to the terminal (stderr) instead.
 
+**Slow rounds.** The server works in rounds: wait for packets, then handle
+signals, clean up, process the federation and forward the packets. While a
+round runs, no packet is forwarded, so a slow round means lag for all players,
+the partners' included. Normally a round takes well below a millisecond. A
+round of 100 ms or more is logged as a warning with the time of each part,
+e.g. *Slow main loop round: 251 ms (signals 0 ms, cleanup 0 ms, federation
+0 ms, 1 packet(s) 250 ms; logging took 250 ms of it)*. The logging time is
+listed separately, as writing to the log is the only part which may have to
+wait for something outside the program (disk, syslog, terminal). There is at
+most one such warning every 10 seconds; further slow rounds are counted and
+summarised. If players notice lag and none of the servers involved logged a
+slow round, the servers were not the cause.
+
 **Exit codes.** 0 = regular end, 1 = a socket could not be opened, 2 = faulty
 command line, 4 = log file could not be opened, 5 = log file could not be
 written, 6 = partner file could not be read or is faulty, 99 = unexpected

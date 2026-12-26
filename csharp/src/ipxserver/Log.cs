@@ -1,6 +1,7 @@
 // ipxserver - standalone dosbox IPX server (C# port of perl/ipxserver.pl)
 // See the copyright notice in Program.cs.
 
+using System.Diagnostics;
 using System.Globalization;
 using System.Net.Sockets;
 using System.Text;
@@ -64,6 +65,19 @@ internal sealed class Log : IDisposable
     /// thread of its own, and their lines must not get mixed up.
     /// </summary>
     private readonly Lock _lock = new();
+
+    /// <summary>
+    /// Time (Stopwatch ticks) the current thread has spent in Syslog() and
+    /// FileLog() so far, waiting for the lock included. The main loop uses it
+    /// to tell how much of a slow round went into logging (see
+    /// Server.ReportSlowRound). Per thread, so the partner threads' logging
+    /// does not count for the main loop.
+    /// </summary>
+    [ThreadStatic]
+    private static long t_spentTicks;
+
+    /// <summary>See <see cref="t_spentTicks"/>.</summary>
+    public static long SpentTicksOfThisThread => t_spentTicks;
 
     /// <summary>
     /// Messages up to this level are passed on, the rest is dropped. This is
@@ -173,9 +187,17 @@ internal sealed class Log : IDisposable
         if (level > MaxLevel) {
             return;
         }
-        lock (_lock)
+        long start = Stopwatch.GetTimestamp();
+        try
         {
-            SyslogUnlocked(level, message);
+            lock (_lock)
+            {
+                SyslogUnlocked(level, message);
+            }
+        }
+        finally
+        {
+            t_spentTicks += Stopwatch.GetTimestamp() - start;
         }
     }
 
@@ -214,9 +236,17 @@ internal sealed class Log : IDisposable
     /// </summary>
     public void FileLog(string message)
     {
-        lock (_lock)
+        long start = Stopwatch.GetTimestamp();
+        try
         {
-            FileLogUnlocked(message);
+            lock (_lock)
+            {
+                FileLogUnlocked(message);
+            }
+        }
+        finally
+        {
+            t_spentTicks += Stopwatch.GetTimestamp() - start;
         }
     }
 

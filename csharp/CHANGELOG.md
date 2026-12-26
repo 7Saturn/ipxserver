@@ -17,6 +17,10 @@ follow [Semantic Versioning](https://semver.org/).
   control connection and relay the game traffic over UDP. No dependency on
   OpenSSL: SHA-256 and HMAC are part of the program.
 - Exit code 6: the partner file could not be read or is faulty.
+- Diagnostics: a round of the main loop taking 100 ms or more is logged as a
+  warning ("Slow main loop round: …") with the time of signals, cleanup,
+  federation, packet handling and logging. At most one warning every
+  10 seconds, further slow rounds are summarised.
 
 - Size limit for IPv6 clients: they may send and receive IPX packets of at most
   1232 bytes (IPv6 minimum MTU of 1280 bytes minus the headers), so that IPv6
